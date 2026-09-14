@@ -21,19 +21,36 @@ import (
 
 const (
 	frpsSSHScanEvery    = 24 * time.Hour // 探测节奏：一天一次足够（隧道极少变，省资源）
-	frpsSSHProbeTimeout = 3 * time.Second
-	frpsSSHJailConf     = "/etc/fail2ban/jail.d/frps-ssh.conf"
+	frpsSSHProbeTimeout = 5 * time.Second
 	frpsSSHBanner       = "SSH-2.0-"
+	// 探测重试：隧道端口首次连接可能较慢（公网隧道冷启动/唤醒），单次超时不足以判死。
+	frpsSSHProbeRetries = 2
+	frpsSSHRetryDelay   = 1500 * time.Millisecond
 )
+
+// frpsSSHJailConf 是 fail2ban frps-ssh jail 配置文件路径。
+// 用 var 而非 const：测试可临时替换为临时目录文件，从而**覆盖真实 sync 逻辑**
+// （若用 const + 真实路径，测试只能"复刻一份逻辑"，那种断言咬不住 bug —— 已踩过）。
+var frpsSSHJailConf = "/etc/fail2ban/jail.d/frps-ssh.conf"
+
+// frpsSSHJailReload 执行 reload（测试中可替换为 no-op，避免真调用 fail2ban-client）。
+var frpsSSHJailReload = func() { _ = exec.Command("fail2ban-client", "reload", "frps-ssh").Run() }
 
 // SSHPortKind 单个 frp 端口的类型/有效性判定。
 type SSHPortKind string
 
 const (
-	KindSSH    SSHPortKind = "ssh"    // 有效 SSH 隧道（连上且回 SSH banner）
-	KindTCP    SSHPortKind = "tcp"    // 连上但非 SSH（HTTP/TLS/自定义）
-	KindDown   SSHPortKind = "down"   // 连不上（隧道失效/未监听）
-	KindSkipped SSHPortKind = "skip"  // 跳过（系统端口等黑名单）
+	KindSSH  SSHPortKind = "ssh"  // 有效 SSH 隧道（连上且回 SSH banner）
+	KindTCP  SSHPortKind = "tcp"  // 连上但非 SSH（HTTP/TLS/自定义）
+	KindDown SSHPortKind = "down" // 连不上（隧道失效/未监听）
+	// ⚠️ unknown 与 tcp 语义**必须区分**（实踩 20260914）：
+	//   tcp     = 连上且读到数据、但确认不是 SSH banner → 可安全判定"非 SSH"
+	//   unknown = 连上但读取超时/被重置，banner 没拿到 → **无法判定**，不得当 tcp
+	// 原实现把读失败归入 tcp → 50122（my16 的 SSH 隧道）某次扫描首连超时被误判 tcp，
+	// 不并入 fail2ban 且 24h 内不重试 → 该 SSH 端口长时间不被保护。
+	// 原则：**"不知道"必须与"不是"分开** —— 不下结论、不动配置、下轮再试。
+	KindUnknown SSHPortKind = "unknown" // 无法判定（连上但读超时/被重置）
+	KindSkipped SSHPortKind = "skip"    // 跳过（系统端口等黑名单）
 )
 
 // PortProbe 单个端口探测结果。
@@ -44,11 +61,11 @@ type PortProbe struct {
 
 // FrpsSSHInfo 面板展示用快照。
 type FrpsSSHInfo struct {
-	Ports   []int       `json:"ports"`   // 判定为有效 SSH 的端口（已并入防御）
-	Probes  []PortProbe `json:"probes"`  // 全部 frp 端口逐项有效性
-	At      string      `json:"at"`      // 最近一次探测时间
-	Next    string      `json:"next"`    // 下次探测时间
-	Err     string      `json:"error"`
+	Ports  []int       `json:"ports"`  // 判定为有效 SSH 的端口（已并入防御）
+	Probes []PortProbe `json:"probes"` // 全部 frp 端口逐项有效性
+	At     string      `json:"at"`     // 最近一次探测时间
+	Next   string      `json:"next"`   // 下次探测时间
+	Err    string      `json:"error"`
 }
 
 var (
@@ -167,23 +184,76 @@ func frpsListeningPorts() []int {
 	return uniqueInts(ports)
 }
 
-// probePort 连接目标端口并读首包：
-//   - 连上且读回 `SSH-2.0-` → KindSSH（有效 SSH 隧道）
-//   - 连上但非 SSH banner → KindTCP（普通隧道，不并入防御）
-//   - 连不上 → KindDown（失效）
+// probePort 连接目标端口并读首包，返回 (类型, 是否有效SSH)。
+//
+// 判定规则（**"不知道"必须与"不是"分开** —— 实踩见 KindUnknown 注释）：
+//   - 连上且读回 `SSH-2.0-`（不要求换行）        → KindSSH
+//   - 连上、读到数据、但**确认**不是 SSH banner   → KindTCP
+//   - 连不上（dial 失败）                        → KindDown
+//   - 连上但读超时/被重置，没拿到 banner          → KindUnknown（**不并入、不剔除**）
+//
+// 含重试：隧道端口首连可能较慢（公网隧道冷启动/唤醒），单次超时不足以判死；
+// 对 down/unknown 结果重试，只要任一轮拿到**确定**结论（ssh/tcp）即返回。
 func probePort(port int) (SSHPortKind, bool) {
+	var lastKind SSHPortKind = KindUnknown
+	attempts := frpsSSHProbeRetries + 1
+	for i := 0; i < attempts; i++ {
+		if i > 0 {
+			time.Sleep(frpsSSHRetryDelay)
+		}
+		kind, ok := probePortOnce(port)
+		if ok {
+			return kind, true // 确认是 SSH
+		}
+		lastKind = kind
+		if kind == KindTCP {
+			return kind, false // 已确认读到数据且非 banner，无需重试
+		}
+		// down / unknown → 可能只是抖动，重试
+	}
+	return lastKind, false
+}
+
+// probePortOnce 单次探测（不含重试）。
+//
+// 逐字节累积读到 banner 前缀即判定，**不要求一次 Read 拿满固定长度**。
+// 实踩：原实现 `n < len("SSH-2.0-")` 判 tcp，且把读失败也归 tcp；
+// 而 SSH banner 较长（如 "SSH-2.0-OpenSSH_8.9p1 Ubuntu-3ubuntu0.x"）时
+// 单次 Read 可能只拿到部分，边界上易误判。
+func probePortOnce(port int) (SSHPortKind, bool) {
 	conn, err := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), frpsSSHProbeTimeout)
 	if err != nil {
 		return KindDown, false
 	}
 	defer conn.Close()
 	_ = conn.SetReadDeadline(time.Now().Add(frpsSSHProbeTimeout))
-	buf := make([]byte, 32)
-	n, rerr := conn.Read(buf)
-	if rerr != nil || n < len(frpsSSHBanner) {
-		return KindTCP, false
+
+	var buf []byte
+	tmp := make([]byte, 32)
+	for len(buf) < 64 {
+		n, rerr := conn.Read(tmp)
+		if n > 0 {
+			buf = append(buf, tmp[:n]...)
+			// 前缀已命中 → 判定为 SSH，不必等换行
+			if strings.HasPrefix(string(buf), frpsSSHBanner) {
+				return KindSSH, true
+			}
+			// 见到换行且前缀不符 → 确认非 SSH
+			if strings.IndexByte(string(buf), '\n') >= 0 {
+				return KindTCP, false
+			}
+			continue
+		}
+		if rerr != nil {
+			if len(buf) > 0 {
+				// 读到过数据但非 banner → 确认是普通 TCP
+				return KindTCP, false
+			}
+			// 一个字节都没读到（超时/被重置）→ **无法判定**
+			return KindUnknown, false
+		}
 	}
-	if strings.HasPrefix(string(buf[:n]), frpsSSHBanner) {
+	if strings.HasPrefix(string(buf), frpsSSHBanner) {
 		return KindSSH, true
 	}
 	return KindTCP, false
@@ -210,9 +280,15 @@ func syncFrpsSSHJailPorts(detected []int, listeners []int) {
 	if err != nil {
 		return
 	}
-	live := map[int]bool{} // 当前 frps 仍在监听的端口（用于保留存活基线、清失效）
+	live := map[int]bool{}   // 当前 frps 仍在监听的端口
+	unsure := map[int]bool{} // 本轮判定为 unknown 的端口（不确定 → 保守保留，不删）
 	for _, p := range listeners {
 		live[p] = true
+	}
+	for _, pr := range FrpsSSHInfoNow().Probes {
+		if pr.Kind == KindUnknown {
+			unsure[pr.Port] = true
+		}
 	}
 	set := map[int]bool{}
 	for _, p := range detected {
@@ -224,10 +300,14 @@ func syncFrpsSSHJailPorts(detected []int, listeners []int) {
 		t := strings.TrimSpace(line)
 		if strings.HasPrefix(t, "port") && !strings.HasPrefix(t, "#") && strings.Contains(line, "=") {
 			idx = i
-			// 保留既存、且当前仍存活的手动/历史端口
+			// 保留既存端口：仍存活(live) 或 本轮不确定(unsure) 都保留；仅「确认不再监听」才剔除。
 			rhs := line[strings.Index(line, "=")+1:]
 			for _, f := range strings.FieldsFunc(rhs, func(r rune) bool { return r == ',' || r == ' ' || r == '\t' }) {
-				if p, e := strconv.Atoi(strings.TrimSpace(f)); e == nil && p > 0 && live[p] {
+				p, e := strconv.Atoi(strings.TrimSpace(f))
+				if e != nil || p <= 0 {
+					continue
+				}
+				if live[p] || unsure[p] {
 					set[p] = true
 				}
 			}
@@ -249,7 +329,7 @@ func syncFrpsSSHJailPorts(detected []int, listeners []int) {
 		lines = append(lines, newLine)
 	}
 	_ = os.WriteFile(frpsSSHJailConf, []byte(strings.Join(lines, "\n")+"\n"), 0o644)
-	_ = exec.Command("fail2ban-client", "reload", "frps-ssh").Run()
+	frpsSSHJailReload()
 }
 
 func intsToCSV(ports []int) string {

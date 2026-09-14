@@ -63,13 +63,17 @@ func RenderFrpsSSHPortsHTML() string {
 				color, label = "#4da3ff", "tcp"
 			case service.KindDown:
 				color, label = "#ffb340", "down"
+			case service.KindUnknown:
+				// 无法判定（连上但读超时/被重置）—— 与 down/skip 区分展示，
+				// 否则运维会误以为"已确认无此隧道"（实踩 20260914）
+				color, label = "#c678dd", "unknown"
 			default:
 				color, label = "#b0b0b8", "skip"
 			}
 			fmt.Fprintf(&b, `<span style="background:rgba(0,0,0,.28);border:1px solid %s55;color:%s;padding:2px 8px;border-radius:5px;font-size:11px;font-family:monospace;">:%d · %s</span>`, color, color, pr.Port, label)
 		}
 		b.WriteString(`</div>`)
-		b.WriteString(`<div style="color:var(--text-muted);font-size:10.5px;">色标：红=SSH 隧道(已入防御) / 蓝=普通 TCP / 黄=失效(down) / 灰=跳过</div>`)
+		b.WriteString(`<div style="color:var(--text-muted);font-size:10.5px;">色标：红=SSH 隧道(已入防御) / 蓝=普通 TCP / 黄=失效(down) / 紫=无法判定(unknown，下轮重试) / 灰=跳过</div>`)
 	}
 
 	b.WriteString(`<div style="color:var(--text-muted);font-size:11px;margin-top:4px;">更新 <span id="frps-ssh-at2">-</span> · 下次 <span id="frps-ssh-next2">-</span></div>`)
