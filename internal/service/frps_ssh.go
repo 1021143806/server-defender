@@ -26,6 +26,10 @@ const (
 	// 探测重试：隧道端口首次连接可能较慢（公网隧道冷启动/唤醒），单次超时不足以判死。
 	frpsSSHProbeRetries = 2
 	frpsSSHRetryDelay   = 1500 * time.Millisecond
+	// 并发探测数：线上 frps 可监听上百端口，串行会拖到 20 分钟（实踩）。
+	frpsSSHScanConcurrency = 16
+	// 单轮扫描总预算：超出即停，剩余记 unknown（保守，不动配置），保证面板有状态。
+	frpsSSHScanBudget = 3 * time.Minute
 )
 
 // frpsSSHJailConf 是 fail2ban frps-ssh jail 配置文件路径。
@@ -120,27 +124,88 @@ func FrpsSSHLoop(done chan struct{}) {
 	}
 }
 
+// scanFrpsSSH 扫描 frps 监听端口，识别 SSH 隧道并同步 jail。
+//
+// **并发 + 总时长上限**（实踩 20260914）：
+// 线上 frps 常监听上百个端口（本机实测 108 个）。串行探测时，
+// 每个端口最坏 (超时×尝试次数 + 重试间隔)，108 × 11.5s ≈ **20 分钟**，
+// 而本循环是「进程启动立即扫一次」→ 面板长时间空白（scanned=0），看起来像卡死。
+//
+// 故：
+//  1. **并发探测**（worker pool，默认 16）—— 把 20 分钟压到 1~2 分钟；
+//  2. **总时长上限** frpsSSHScanBudget（默认 3 分钟）—— 超出即停，
+//     未探到的端口记 unknown（**保守：既不加也不删**），并写入 err 说明，
+//     保证面板**一定有状态**、且不会因个别慢端口拖死整轮。
+//
+// frpsPortsSource 取 frps 监听端口（var 便于测试注入，覆盖真实 scan 逻辑）。
+var frpsPortsSource = frpsListeningPorts
+
+// frpsScanNow 时钟（测试可注入以观察预算行为）。
+var frpsScanNow = time.Now
+
 func scanFrpsSSH() {
-	ports := frpsListeningPorts()
+	ports := frpsPortsSource()
 	if len(ports) == 0 {
 		setSSHState(nil, nil, "未检测到 frps 监听端口")
 		return
 	}
-	var probes []PortProbe
-	var ssh []int
-	for _, p := range ports {
+
+	results := make([]PortProbe, len(ports))
+	targets := make([]int, 0, len(ports)) // 需要探测的端口索引（跳过 skipPorts）
+	for i, p := range ports {
 		if skipPorts[p] {
-			probes = append(probes, PortProbe{Port: p, Kind: KindSkipped})
+			results[i] = PortProbe{Port: p, Kind: KindSkipped}
 			continue
 		}
-		kind, ok := probePort(p)
-		probes = append(probes, PortProbe{Port: p, Kind: kind})
-		if ok {
+		targets = append(targets, i)
+	}
+
+	// worker pool 并发探测；总预算到点即停止派发并等待已派发的收尾
+	sem := make(chan struct{}, frpsSSHScanConcurrency)
+	var wg sync.WaitGroup
+	deadline := frpsScanNow().Add(frpsSSHScanBudget)
+	var mu sync.Mutex
+	probed := 0
+
+	for _, idx := range targets {
+		if frpsScanNow().After(deadline) {
+			break // 预算用尽：剩余端口保持零值（下面归一为 unknown）
+		}
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(idx int) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			kind, _ := probePort(ports[idx])
+			mu.Lock()
+			results[idx] = PortProbe{Port: ports[idx], Kind: kind}
+			probed++
+			mu.Unlock()
+		}(idx)
+	}
+	wg.Wait()
+
+	// 未探到的端口：显式标 unknown（零值 Kind 是空串，需归一到 unknown 语义）
+	var ssh []int
+	probes := make([]PortProbe, len(ports))
+	for i, p := range ports {
+		r := results[i]
+		if r.Kind == "" {
+			r = PortProbe{Port: p, Kind: KindUnknown}
+		}
+		probes[i] = r
+		if r.Kind == KindSSH {
 			ssh = append(ssh, p)
 		}
 	}
 	sort.Ints(ssh)
-	setSSHState(ssh, probes, "")
+
+	errMsg := ""
+	if probed < len(targets) {
+		errMsg = fmt.Sprintf("本轮预算(%s)内仅探测 %d/%d 个端口，其余记为 unknown 下轮重试",
+			frpsSSHScanBudget, probed, len(targets))
+	}
+	setSSHState(ssh, probes, errMsg)
 	if len(ssh) > 0 {
 		syncFrpsSSHJailPorts(ssh, ports)
 	}

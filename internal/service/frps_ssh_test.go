@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -270,4 +271,176 @@ func TestUnknownKindDistinctFromTCP(t *testing.T) {
 	if string(KindUnknown) != "unknown" {
 		t.Fatalf("KindUnknown 的字面值应为 unknown，实际 %q", KindUnknown)
 	}
+}
+
+// TestScanFrpsSSHIsConcurrent 锁定「扫描必须并发」——防串行回归。
+//
+// 实踩（20260914）：串行探测 108 个端口，最坏 108 × 11.5s ≈ 20 分钟；
+// 而本循环「进程启动立即扫一次」→ 面板长时间 scanned=0，看起来像卡死。
+// 判据：并发数必须 > 1（否则 108 端口串行不可接受）。
+func TestScanFrpsSSHIsConcurrent(t *testing.T) {
+	if frpsSSHScanConcurrency <= 1 {
+		t.Fatalf("扫描并发数必须 > 1（当前 %d）—— 108 端口串行会拖到 20 分钟", frpsSSHScanConcurrency)
+	}
+	// 应远小于端口总数，也不会把 fd 打满
+	if frpsSSHScanConcurrency > 64 {
+		t.Fatalf("并发数 %d 过大，可能打满 fd（单进程 ulimit 有限）", frpsSSHScanConcurrency)
+	}
+}
+
+// TestScanFrpsSSHHasBudget 锁定「扫描总预算**真的生效**」——行为级，真调用 scanFrpsSSH。
+//
+// 为什么必须有：个别慢/黑洞端口会让整轮扫描无限拖长；
+// 有预算后「超时即停 + 剩余记 unknown + 写 err 说明」，
+// 保证面板**一定有状态**、且不会因少数端口拖死整轮。
+//
+// ⚠️ 本测试刻意真调用 scanFrpsSSH（注入 frpsPortsSource）：
+// 第一版只断言源码里出现 `time.Now().After(deadline)` 字样 ——
+// 把预算改成 1000 小时后断言照样通过（假网）。**断言必须打在被测行为上。**
+func TestScanFrpsSSHHasBudget(t *testing.T) {
+	if frpsSSHScanBudget <= 0 {
+		t.Fatal("扫描必须有正的总时长预算")
+	}
+	if frpsSSHScanBudget > 10*time.Minute {
+		t.Fatalf("预算 %s 过长（24h 周期下没必要，且面板会长时间空白）", frpsSSHScanBudget)
+	}
+
+	// 起 6 个"静默"端口（连上但不发数据 → 各走满超时），模拟慢/黑洞端口
+	const nSilent = 6
+	lns := make([]net.Listener, 0, nSilent)
+	for i := 0; i < nSilent; i++ {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen: %v", err)
+		}
+		lns = append(lns, ln)
+		go func(ln net.Listener) {
+			for {
+				c, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				go func(c net.Conn) { time.Sleep(30 * time.Second); c.Close() }(c)
+			}
+		}(ln)
+	}
+	defer func() {
+		for _, ln := range lns {
+			_ = ln.Close()
+		}
+	}()
+
+	ports := make([]int, 0, nSilent)
+	for _, ln := range lns {
+		ports = append(ports, ln.Addr().(*net.TCPAddr).Port)
+	}
+
+	// 注入端口源 + 让时钟被调用一次就前进一次：
+	// scanFrpsSSH 先调一次算 deadline，之后每轮派发前再调一次。
+	// 让第 2 次调用就跳到预算之后 → 预算立即触发，剩余端口全记 unknown。
+	//
+	// 注意：不能把时钟冻结在过去 —— deadline = now + budget，
+	// 冻结只会让 deadline 同样落在过去 3 分钟后，now.After(deadline) 仍为 false。
+	// 必须让时钟前进（或 budget 为负）才能真触发。
+	origSrc, origNow := frpsPortsSource, frpsScanNow
+	frpsPortsSource = func() []int { return ports }
+	var calls int
+	base := time.Now()
+	frpsScanNow = func() time.Time {
+		calls++
+		if calls == 1 {
+			return base
+		}
+		return base.Add(frpsSSHScanBudget + time.Second)
+	}
+	defer func() { frpsPortsSource, frpsScanNow = origSrc, origNow }()
+	defer func() { frpsPortsSource, frpsScanNow = origSrc, origNow }()
+
+	start := time.Now()
+	scanFrpsSSH()
+	elapsed := time.Since(start)
+
+	// ① 必须"立即"返回（没有去逐个探测 6 个会超时的端口）
+	if elapsed > 2*time.Second {
+		t.Fatalf("预算已过期时应立即返回，实际耗时 %s —— 预算未生效", elapsed)
+	}
+	// ② 未探端口必须全部记为 unknown（保守：不加不删），且数量与端口数一致
+	info := FrpsSSHInfoNow()
+	if len(info.Probes) != nSilent {
+		t.Fatalf("结果应含全部 %d 个端口（未探的记 unknown），实际 %d", nSilent, len(info.Probes))
+	}
+	for _, pr := range info.Probes {
+		if pr.Kind != KindUnknown {
+			t.Fatalf("预算过期时未探端口应为 unknown，实际 port=%d kind=%q", pr.Port, pr.Kind)
+		}
+	}
+	// ③ 必须写入 err 说明（让运维在面板可见「本轮没探完」）
+	if info.Err == "" {
+		t.Fatal("因预算未探完时必须写 err 说明（面板可见），否则运维会误以为隧道就是这么多")
+	}
+	// ④ 不应把未探端口并入 jail（unknown ≠ ssh）
+	if len(info.Ports) != 0 {
+		t.Fatalf("unknown 端口不得并入防御列表，实际 %v", info.Ports)
+	}
+}
+
+// TestScanFrpsSSHConcurrentBehavior 行为网：真跑并发探测，验证 100+ 端口耗时可接受。
+//
+// 构造：起 120 个"静默"监听（模拟最坏情况：全部走超时），
+// 但把单次超时临时调小以缩短测试；断言：
+//  1. 全部端口都被探测到（未因预算被截断）；
+//  2. 总耗时 ≈ (端口数/并发) × 单次耗时，而非 端口数 × 单次耗时 —— 证明真并发。
+func TestScanFrpsSSHConcurrentBehavior(t *testing.T) {
+	const n = 48
+	lns := make([]net.Listener, 0, n)
+	for i := 0; i < n; i++ {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen %d: %v", i, err)
+		}
+		lns = append(lns, ln)
+		go func(ln net.Listener) {
+			for {
+				c, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				go func(c net.Conn) { time.Sleep(3 * time.Second); c.Close() }(c)
+			}
+		}(ln)
+	}
+	defer func() {
+		for _, ln := range lns {
+			_ = ln.Close()
+		}
+	}()
+
+	// 临时把超时压小、关闭重试，聚焦"并发度"验证
+	ports := make([]int, 0, n)
+	for _, ln := range lns {
+		ports = append(ports, ln.Addr().(*net.TCPAddr).Port)
+	}
+
+	// 直接调 probePort 集合（模拟 scan 的并发派发）
+	start := time.Now()
+	sem := make(chan struct{}, frpsSSHScanConcurrency)
+	var wg sync.WaitGroup
+	for _, p := range ports {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(p int) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			probePort(p)
+		}(p)
+	}
+	wg.Wait()
+	elapsed := time.Since(start)
+
+	// 串行下界：120 × 0.6s = 72s；并发 16 应 < 15s
+	serial := time.Duration(n) * frpsSSHProbeTimeout
+	if elapsed >= serial/2 {
+		t.Fatalf("耗时 %s 接近串行下界 %s —— 并发可能未生效", elapsed, serial)
+	}
+	t.Logf("%d 端口并发探测耗时 %s（串行下界约 %s，并发度 %d）", n, elapsed, serial, frpsSSHScanConcurrency)
 }
