@@ -1,30 +1,46 @@
 // Server Defender — 服务器安全与自愈中心 (Go 版 v3.8.1)
 // v3.8.1: 修复 ProcTrace 自身吃 CPU —— loadAuditExecs 调 ausearch 时未加时间窗，
-//         会全量扫描 /var/log/audit 下全部轮转文件（本机实测 50 个 ≈ 988MB），
-//         单次约 6s 打满 1 核，每 60s 一轮 ≈ 吃掉 10% CPU，且输出 251MB/185 万行。
-//         因监控行为污染被监控指标，还导致本模块自身反复误报 "CPU≥85%"。
-//         加 `-ts recent`（最近 10 分钟）后实测 6.2MB / 0.36s，父链解析功能不变。
+//
+//	会全量扫描 /var/log/audit 下全部轮转文件（本机实测 50 个 ≈ 988MB），
+//	单次约 6s 打满 1 核，每 60s 一轮 ≈ 吃掉 10% CPU，且输出 251MB/185 万行。
+//	因监控行为污染被监控指标，还导致本模块自身反复误报 "CPU≥85%"。
+//	加 `-ts recent`（最近 10 分钟）后实测 6.2MB / 0.36s，父链解析功能不变。
+//
 // v3.8.0: 配置哨兵+出站哨兵——5min 轮询 ~/.dsh 关键配置(settings/credentials/AGENTS.md)，
-//         哈希 diff+规则扫描抓 dsh2shell 类注入(canary/provider裸IP C2/可疑key/审批never)，
-//         命中即自动双向封禁 C2(复用 BlockIP+中转机同步)；另扫描 ESTABLISHED 出站，
-//         公网非白名单端口(≥3连接或命中历史C2端口)告警。状态持久化 data/config_sentinel.json。
+//
+//	哈希 diff+规则扫描抓 dsh2shell 类注入(canary/provider裸IP C2/可疑key/审批never)，
+//	命中即自动双向封禁 C2(复用 BlockIP+中转机同步)；另扫描 ESTABLISHED 出站，
+//	公网非白名单端口(≥3连接或命中历史C2端口)告警。状态持久化 data/config_sentinel.json。
+//
 // v3.6.0: 月度流量 L2 归因新增 nftables 计数后端——对不导出 /proc/net/nf_conntrack dump 的
-//         内核(如阿里云中转机),用隔离表 traffic_mon(仅计数不拦包)按监听端口拿字节归因,
-//         自动回退:conntrack 后端不可用即切 nft,无需开 conntrack 记账,保持低负载。
+//
+//	内核(如阿里云中转机),用隔离表 traffic_mon(仅计数不拦包)按监听端口拿字节归因,
+//	自动回退:conntrack 后端不可用即切 nft,无需开 conntrack 记账,保持低负载。
+//
 // v3.5.1: 月度流量端口明细去 0 字节噪音——仅实际增量>0 才建端口条目，精简 JSON。
 // v3.5.0: 月度流量用量统计——L1 网卡月总量(/proc/net/dev 差分,零开销) + L2 按端口/进程
-//         归因(conntrack 记账,可降级)。网络页新卡片「📊 月度流量用量」,懒加载 /api/traffic。
+//
+//	归因(conntrack 记账,可降级)。网络页新卡片「📊 月度流量用量」,懒加载 /api/traffic。
+//
 // v3.4.0: WebMon 实例今日请求数去写死,按今日请求数降序动态展示。
 // v3.3.1: Reaper 误杀治理——CPU 持续采样确认 + grep/find 遍历参数豁免 + 文案分钟数修正。
 // v3.3.0: 执行来源追溯(ProcTrace)——基于 auditd execve 审计，对可疑进程回查父链，
-//         回答"命令从哪个入口/谁触发进来的"(PAM/SSH/cron/su/systemd 触发判定)。
+//
+//	回答"命令从哪个入口/谁触发进来的"(PAM/SSH/cron/su/systemd 触发判定)。
+//
 // v3.2.1: 启动面基线(BootGuard)——枚举全部开机执行路径(systemd/cron/sysv/pam/preload/
-//         profile/module/boot/uefi)，干净机身基线+dirty diff，拦截"开机自动拉起"类持久化。
+//
+//	profile/module/boot/uefi)，干净机身基线+dirty diff，拦截"开机自动拉起"类持久化。
+//
 // v3.2.0: 进程级安全(ProcGuard) + 文件完整性(FileIntegrity)——复刻 2026-09-04 Pickai/ComfyUI
-//         入侵复盘的两个杀招：userland 伪装内核线程检测 + setuid-root 掉包检测 +
-//         pacman -Qkk / debsums 系统文件完整性校验。
+//
+//	入侵复盘的两个杀招：userland 伪装内核线程检测 + setuid-root 掉包检测 +
+//	pacman -Qkk / debsums 系统文件完整性校验。
+//
 // v3.1.0: SSH 攻击「目标端口」归因——新增 FrpsAttackLoop 解析 frps.log，
-//         事件流/TOP IP 展示每条攻击命中的目标端口（frp 隧道端口或 :22）。
+//
+//	事件流/TOP IP 展示每条攻击命中的目标端口（frp 隧道端口或 :22）。
+//
 // 结构标准化：数据目录改为「运行目录/data」（DEFENDER_DATA_DIR 可覆盖），不再跟二进制走；
 // 清理 internal/store 死代码、根目录旧二进制/备份，补齐 config/logs/skill/doc/test 标准目录。
 // 单二进制，内含 Web 面板 + 后台常驻协程：
@@ -65,6 +81,9 @@ func main() {
 	go service.WebMonLoop(done)
 	// frps-ssh：每日识别 frp SSH 隧道端口并同步 frps-ssh 防御（banner 探测 + 端口有效性判定）
 	go service.FrpsSSHLoop(done)
+	// frps-ssh-change：tail frps.log，发现「新隧道监听」即触发一次扫描（1h 冷却）——
+	// 避免新增 SSH 隧道后要等最长 24h 才纳入 fail2ban（实踩 20260915 50124）
+	go service.FrpsSSHChangeLoop(done)
 	// traffic：月度流量用量统计（L1 网卡月总量 + L2 按端口/进程归因，低负载 60s 采样）——v3.5.0 新增
 	go service.TrafficLoop(done)
 	// frps-attack：实时 tail frps.log 记录 SSH 攻击命中隧道（目标端口归因，供事件流/TOP IP 展示）
@@ -214,7 +233,7 @@ func main() {
 		port = "8899"
 	}
 	addr := "0.0.0.0:" + port
-	fmt.Println("[server-defender] v3.8.3 Go 版启动，监听", addr)
+	fmt.Println("[server-defender] v3.8.4 Go 版启动，监听", addr)
 	if err := http.ListenAndServe(addr, mux); err != nil {
 		fmt.Println("[main] server err:", err)
 		os.Exit(1)

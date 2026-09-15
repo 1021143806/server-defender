@@ -444,3 +444,194 @@ func TestScanFrpsSSHConcurrentBehavior(t *testing.T) {
 	}
 	t.Logf("%d 端口并发探测耗时 %s（串行下界约 %s，并发度 %d）", n, elapsed, serial, frpsSSHScanConcurrency)
 }
+
+// TestFrpsListenPortRegex 锁定「新隧道监听」行的解析（真实日志样例）。
+func TestFrpsListenPortRegex(t *testing.T) {
+	cases := []struct {
+		line string
+		port string
+		hit  bool
+	}{
+		// 真实样例（中转机 frps.log）
+		{"2026-09-15 08:51:47.026 [I] [proxy/tcp.go:82] [243a506f50bb11e1] [my16ssh-bak] tcp proxy listen port [50124]", "50124", true},
+		{"2026-09-15 08:55:46.451 [I] [proxy/tcp.go:82] [b09034589a1d8fbf] [a3.ssh-bak] tcp proxy listen port [50124]", "50124", true},
+		{"2026-09-15 08:51:47.020 [I] [proxy/tcp.go:82] [243a506f50bb11e1] [my16ssh] tcp proxy listen port [50122]", "50122", true},
+		// 非触发行：连接、关闭、错误
+		{"2026-09-03 16:32:03.245 [I] [proxy/proxy.go:256] [863e] [b2.ssh] get a user connection [117.185.159.175:20721]", "", false},
+		{"2026-09-15 08:51:46.907 [W] [proxy/proxy.go:253] [d297] [ssh-bak] listener is closed: accept tcp [::]:50124: use of closed network connection", "", false},
+		{"2026-09-15 08:58:27.934 [W] [server/control.go:367] [6721] new proxy [a5.3x-ui] type [https] error: type [https] not supported", "", false},
+	}
+	for _, c := range cases {
+		m := reFrpsListenPort.FindStringSubmatch(c.line)
+		if c.hit {
+			if m == nil {
+				t.Errorf("应命中但未命中: %s", c.line)
+				continue
+			}
+			if m[1] != c.port {
+				t.Errorf("端口解析错误：期望 %s 实际 %s", c.port, m[1])
+			}
+		} else if m != nil {
+			t.Errorf("不应命中但命中了（%v）: %s", m, c.line)
+		}
+	}
+}
+
+// TestRequestFrpsSSHRescanCoalesces 锁定「并发请求合并」（容量 1 的 channel 天然去重）。
+func TestRequestFrpsSSHRescanCoalesces(t *testing.T) {
+	// 清空
+	for {
+		select {
+		case <-frpsSSHRescanReq:
+			continue
+		default:
+		}
+		break
+	}
+	// 连续请求 10 次，应只留下 1 个 pending
+	for i := 0; i < 10; i++ {
+		requestFrpsSSHRescan()
+	}
+	n := 0
+	for {
+		select {
+		case <-frpsSSHRescanReq:
+			n++
+			continue
+		default:
+		}
+		break
+	}
+	if n != 1 {
+		t.Fatalf("10 次请求应合并为 1 个 pending（避免重连风暴触发多次全量扫描），实际 %d", n)
+	}
+}
+
+// TestFrpsSSHChangeCooldownValue 锁定冷却时长为 1h（用户指定），且不得过短（无法合并风暴）。
+func TestFrpsSSHChangeCooldownValue(t *testing.T) {
+	if frpsSSHChangeCooldown != time.Hour {
+		t.Fatalf("变更触发冷却应为 1h（用户指定），实际 %s", frpsSSHChangeCooldown)
+	}
+	// 24h 定时兜底必须保留（防日志轮转漏事件）
+	if frpsSSHScanEvery != 24*time.Hour {
+		t.Fatalf("24h 定时兜底应保留，实际 %s", frpsSSHScanEvery)
+	}
+}
+
+// TestFrpsSSHChangeLoopWired 锁定「变更循环已接入 main」——
+// 防"写了 loop 但忘了 go 起来"（静默失效，与 offline-multi 那次同类）。
+func TestFrpsSSHChangeLoopWired(t *testing.T) {
+	src, err := os.ReadFile("../../main.go")
+	if err != nil {
+		t.Skip("无法读 main.go")
+	}
+	s := string(src)
+	if !strings.Contains(s, "go service.FrpsSSHChangeLoop(done)") {
+		t.Error("FrpsSSHChangeLoop 必须在 main 里被 go 起来（否则变更触发静默失效）")
+	}
+	if !strings.Contains(s, "go service.FrpsSSHLoop(done)") {
+		t.Error("FrpsSSHLoop 应保留（24h 兜底）")
+	}
+}
+
+// TestFrpsSSHChangeLoopTriggersRescan 行为网：**真跑 change loop**，
+// 往日志追一行「新隧道监听」，断言它真的发出了 rescan 请求（而不是只匹配了正则）。
+//
+// 为什么必须行为级：正则单测很容易"变异不咬"（宽松/严格写法对样例等价），
+// 而真正要保证的是**触发链路通**：tail → 匹配 → 冷却检查 → 发信号。
+// 三个环节任一断裂（如忘了 go 起来、信号发错 channel、冷却算反），正则测试都发现不了。
+func TestFrpsSSHChangeLoopTriggersRescan(t *testing.T) {
+	// 准备临时日志（FRPS_LOG 可注入）
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "frps.log")
+	if err := os.WriteFile(logPath, []byte(""), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("FRPS_LOG", logPath)
+
+	// 清空可能残留的 pending
+	drainRescan()
+
+	// 关键：重置冷却（包级变量），避免受其他测试影响
+	origCooldown := frpsSSHChangeCooldown
+	_ = origCooldown // const，仅供说明；冷却靠 last（函数局部）——见下
+
+	done := make(chan struct{})
+	defer close(done)
+	go FrpsSSHChangeLoop(done)
+
+	// 等 tail 起来（tail -F -n 0 需一点时间建立）
+	time.Sleep(1500 * time.Millisecond)
+
+	// 追加一行「新隧道监听」
+	f, err := os.OpenFile(logPath, os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = f.WriteString("2026-09-15 08:51:47.026 [I] [proxy/tcp.go:82] [243a] [my16ssh-bak] tcp proxy listen port [50124]\n")
+	_ = f.Close()
+
+	// 断言：应收到 rescan 请求
+	select {
+	case <-frpsSSHRescanReq:
+	// ok
+	case <-time.After(8 * time.Second):
+		t.Fatal("追加「新隧道监听」行后应触发 rescan 请求（链路：tail→匹配→冷却→发信号）" +
+			"—— 未收到说明触发链路断开（正则/冷却/channel 之一有问题）")
+	}
+}
+
+// TestFrpsSSHChangeLoopIgnoresNonTriggerLines 行为网：非触发行（连接/关闭/报错）**不得**触发。
+func TestFrpsSSHChangeLoopIgnoresNonTriggerLines(t *testing.T) {
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "frps.log")
+	if err := os.WriteFile(logPath, []byte(""), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("FRPS_LOG", logPath)
+	drainRescan()
+
+	// 用**独立**的 loop 实例，避免与上一个测试共享冷却状态
+	done := make(chan struct{})
+	defer close(done)
+	go FrpsSSHChangeLoop(done)
+	time.Sleep(1500 * time.Millisecond)
+
+	f, _ := os.OpenFile(logPath, os.O_APPEND|os.O_WRONLY, 0o644)
+	_, _ = f.WriteString("2026-09-15 08:51:46.907 [W] [proxy/proxy.go:253] [d297] [ssh-bak] listener is closed: accept tcp [::]:50124: use of closed network connection\n")
+	_, _ = f.WriteString("2026-09-03 16:32:03.245 [I] [proxy/proxy.go:256] [863e] [b2.ssh] get a user connection [117.185.159.175:20721]\n")
+	_, _ = f.WriteString("2026-09-15 08:58:27.934 [W] [server/control.go:367] [6721] new proxy [a5.3x-ui] type [https] error\n")
+	_ = f.Close()
+
+	select {
+	case <-frpsSSHRescanReq:
+		t.Fatal("非触发行（关闭/连接/报错）不得触发 rescan")
+	case <-time.After(4 * time.Second):
+		// ok：正确忽略
+	}
+
+	// 必须补一条正向对照：否则"正则写坏成什么都不匹配"也能让本测试通过（假网）——
+	// 必须证明**同一个 loop 对触发行仍有反应**，才能确认上一步是"正确忽略"。
+	f2, _ := os.OpenFile(logPath, os.O_APPEND|os.O_WRONLY, 0o644)
+	_, _ = f2.WriteString("2026-09-15 09:30:00.000 [I] [proxy/tcp.go:82] [aaaa] [newtunnel] tcp proxy listen port [50999]\n")
+	_ = f2.Close()
+	select {
+	case <-frpsSSHRescanReq:
+	// ok：触发行有效 → 上一步的忽略是真忽略
+	case <-time.After(8 * time.Second):
+		t.Fatal("同一 loop 对触发行也必须触发 —— 未触发说明正则整体失灵，" +
+			"此时上一步的忽略是假通过（不是判断正确，而是根本没在匹配）")
+	}
+}
+
+// drainRescan 清空 pending 的 rescan 请求。
+func drainRescan() {
+	for {
+		select {
+		case <-frpsSSHRescanReq:
+			continue
+		default:
+		}
+		return
+	}
+}

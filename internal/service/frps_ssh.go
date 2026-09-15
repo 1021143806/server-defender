@@ -1,10 +1,12 @@
 package service
 
 import (
+	"bufio"
 	"fmt"
 	"net"
 	"os"
 	"os/exec"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -110,6 +112,14 @@ func FrpsSSHInfoNow() FrpsSSHInfo {
 }
 
 // FrpsSSHLoop 周期扫描：启动立即一次 + 每 24h 一次。
+// FrpsSSHLoop 周期扫描 + 变更触发：
+//
+//	· 启动立即一次（覆盖启动前的遗漏）；
+//	· 每 frpsSSHScanEvery(24h) 兜底一次（防日志轮转漏事件 / 进程重启期错过）；
+//	· 收到 frpsSSHRescanReq（由 FrpsSSHChangeLoop 在「新隧道监听」时发出）立即扫一次。
+//
+// 三路并存的理由：定时太慢（新增隧道最长裸奔 24h，实踩 50124），
+// 纯事件又可能漏（日志 5MB×3 轮转 ≈ 10h 窗口、进程重启期无事件）→ 互补。
 func FrpsSSHLoop(done chan struct{}) {
 	scanFrpsSSH()
 	ticker := time.NewTicker(frpsSSHScanEvery)
@@ -117,6 +127,9 @@ func FrpsSSHLoop(done chan struct{}) {
 	for {
 		select {
 		case <-ticker.C:
+			scanFrpsSSH()
+		case <-frpsSSHRescanReq:
+			fmt.Println("[frps-ssh] 变更触发：开始扫描")
 			scanFrpsSSH()
 		case <-done:
 			return
@@ -413,4 +426,83 @@ func FrpsSSHPortsSummary() string {
 		fmt.Fprintf(&b, ":%d=%s ", pr.Port, pr.Kind)
 	}
 	return strings.TrimSpace(b.String())
+}
+
+// ── 变更触发扫描（20260915）──
+//
+// 背景：原设计只有 24h 定时扫描 → 新增 SSH 隧道后最长要等 24h 才纳入 fail2ban，
+// 期间该端口**裸奔**。而"新增隧道"是常见操作（如 20260915 加的 50124），
+// 用户以为加好了，实际防护要等一天。
+//
+// 方案（用户定）：**不缩短定时周期**，改为「变更时触发 + 1h 冷却」：
+//
+//	· tail frps.log，命中「新隧道开始监听」行 → 触发一次扫描；
+//	· 1h 冷却：frpc 重连风暴会在几分钟内产生多条 listen 行（实测 08:50-08:55 有 6 条），
+//	  冷却把抖动合并成一次扫描，避免无谓的全量探测；
+//	· 24h 定时**保留为兜底**：日志 5MB×3 轮转 ≈ 10h 窗口，且进程重启期可能错过事件。
+//
+// 触发行形态（frps.log 真实样例）：
+//
+//	2026-09-15 08:51:47.026 [I] [proxy/tcp.go:82] [243a...] [my16ssh-bak] tcp proxy listen port [50124]
+var reFrpsListenPort = regexp.MustCompile(`\[[^\]]+\] tcp proxy listen port \[(\d+)\]`)
+
+const frpsSSHChangeCooldown = time.Hour // 变更触发的冷却：合并重连风暴
+
+// frpsSSHRescanReq 变更触发的扫描请求信号（容量 1，天然合并并发请求）。
+var frpsSSHRescanReq = make(chan struct{}, 1)
+
+// requestFrpsSSHRescan 请求一次（非阻塞）变更触发扫描；已有 pending 则丢弃本请求。
+func requestFrpsSSHRescan() {
+	select {
+	case frpsSSHRescanReq <- struct{}{}:
+	default: // 已有待处理请求，合并
+	}
+}
+
+// FrpsSSHChangeLoop tail frps.log，发现「新隧道监听」即请求扫描（带 1h 冷却）。
+// 与 FrpsAttackLoop 并存：两者各自 tail 同一日志，正则互不干扰。
+func FrpsSSHChangeLoop(done <-chan struct{}) {
+	last := time.Time{}
+	for {
+		proc := exec.Command("tail", "-F", "-n", "0", frpsLogPath())
+		stdout, err := proc.StdoutPipe()
+		if err != nil {
+			select {
+			case <-time.After(frpsConnectEvery):
+				continue
+			case <-done:
+				return
+			}
+		}
+		if err := proc.Start(); err != nil {
+			select {
+			case <-time.After(frpsConnectEvery):
+				continue
+			case <-done:
+				return
+			}
+		}
+		scanner := bufio.NewScanner(stdout)
+		scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+		for scanner.Scan() {
+			line := scanner.Text()
+			if !reFrpsListenPort.MatchString(line) {
+				continue
+			}
+			// 冷却：1h 内只记一次（重连风暴合并）
+			if time.Since(last) < frpsSSHChangeCooldown {
+				continue
+			}
+			last = time.Now()
+			fmt.Printf("[frps-ssh] 检测到新隧道监听，触发扫描（冷却 %s）: %s\n", frpsSSHChangeCooldown, strings.TrimSpace(line))
+			requestFrpsSSHRescan()
+		}
+		_ = proc.Wait()
+		select {
+		case <-done:
+			return
+		case <-time.After(frpsConnectEvery):
+			// tail 异常退出后自动重启续读
+		}
+	}
 }
