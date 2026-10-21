@@ -65,7 +65,7 @@ type WebHit struct {
 type WebIPStat struct {
 	IP     string           `json:"ip"`
 	Domain string           `json:"domain"`
-	Count  int64            `json:"count"`  // 窗口内总请求
+	Count  int64            `json:"count"` // 窗口内总请求
 	First  string           `json:"first"`
 	Last   string           `json:"last"`
 	LastTs int64            `json:"last_ts"`
@@ -105,10 +105,10 @@ type webmonState struct {
 	todayRequests int64
 	todayIPSet    map[string]bool
 	totalRequests int64
-	offs          map[string]int64        // 各日志文件已消费偏移（进程内，重启后回扫兜底）
-	rateMu        sync.Mutex              // 保护 rateHits（s.mu 已被 record 持有时仍需写窗口）
-	rateHits      map[string][]int64      // ip → 窗口内命中时间戳；key 前缀 "4:" 为 4xx 旁路
-	alertDedupe   map[string]time.Time    // 告警去重：dedupeKey → 上次触发时间
+	offs          map[string]int64     // 各日志文件已消费偏移（进程内，重启后回扫兜底）
+	rateMu        sync.Mutex           // 保护 rateHits（s.mu 已被 record 持有时仍需写窗口）
+	rateHits      map[string][]int64   // ip → 窗口内命中时间戳；key 前缀 "4:" 为 4xx 旁路
+	alertDedupe   map[string]time.Time // 告警去重：dedupeKey → 上次触发时间
 }
 
 func newWebmonState() *webmonState {
@@ -446,13 +446,13 @@ func (s *webmonState) collectRateAlerts(h WebHit, ts time.Time, out *[]webmonAle
 	total := pruneHits(s.rateHits, h.IP, cutoff)
 	if total > webmonFreqLimit {
 		*out = append(*out, webmonAlertReq{level: "warning", title: "访问频率异常",
-			detail:   fmt.Sprintf("%s 5 分钟内请求 %d 次（阈值 %d），最近路径 %s", h.IP, total, webmonFreqLimit, h.Path),
+			detail:    fmt.Sprintf("%s 5 分钟内请求 %d 次（阈值 %d），最近路径 %s", h.IP, total, webmonFreqLimit, h.Path),
 			dedupeKey: h.IP + ":freq", ts: ts})
 	}
 	bad := pruneHits(s.rateHits, "4:"+h.IP, cutoff)
 	if bad > webmonScanLimit {
 		*out = append(*out, webmonAlertReq{level: "warning", title: "疑似扫描探测",
-			detail:   fmt.Sprintf("%s 5 分钟内 4xx 响应 %d 次（阈值 %d），最近路径 %s", h.IP, bad, webmonScanLimit, h.Path),
+			detail:    fmt.Sprintf("%s 5 分钟内 4xx 响应 %d 次（阈值 %d），最近路径 %s", h.IP, bad, webmonScanLimit, h.Path),
 			dedupeKey: h.IP + ":scan", ts: ts})
 	}
 }
@@ -476,6 +476,9 @@ func (s *webmonState) emitAlert(a webmonAlertReq) {
 		alerts = alerts[len(alerts)-webmonAlertMax:]
 	}
 	saveWebAlerts(alerts)
+	// v3.11.0：推送到 PostSup 消息中心。⚠️ 在去重之后，
+	//    所以不会因为上报而破坏既有的限频语义。
+	Report(netmonReportLevel(a.level), "defender.webmon", a.title, a.detail)
 }
 
 // pruneHits 裁剪窗口外时间戳并返回窗口内数量。

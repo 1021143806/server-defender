@@ -459,6 +459,18 @@ func procGuardOnce(doSetuid bool) {
 	procGuardMu.Lock()
 	procGuardLatest = snap
 	procGuardMu.Unlock()
+	// v3.11.0：上报到 PostSup 消息中心。
+	//
+	// ⚠⚠ 必须**去重**：procGuardOnce 每轮都重建 alerts（不是追加），
+	//    若直接遍历上报，同一个可疑进程会在**每一轮**重复出现在消息中心。
+	//    判据：用（kind + pid + path）做稳定标识，只上报**本进程生命周期内首次见到**的。
+	for _, a := range alerts {
+		id := a.Kind + "|" + strconv.Itoa(a.PID) + "|" + a.Path + "|" + a.Exe
+		if !rememberProcReport(id) {
+			continue
+		}
+		Report("warn", "defender.procguard", "可疑进程："+a.Message, a.Exe+" "+a.Path)
+	}
 }
 
 // procGuardSetuidLatest 保存最近一次 setuid 扫描结果（供快照回显，未到周期时复用上一轮）。
@@ -495,4 +507,33 @@ func RebuildSetuidBaseline() bool {
 		return false
 	}
 	return atomicWrite(setuidAllowPath(), mustJSON(full)) == nil
+}
+
+// procGuardReported 记录**已上报过**的进程标识（v3.11.0）。
+//
+// ⚠️ 为什么要有它：procGuardOnce 每轮重建 alerts 列表，
+//
+//	不去重的话同一个可疑进程每 30 秒就向消息中心抛一次，
+//	24 小时就是 2880 条（而消息中心很快就被它刷沉。
+//
+// ⚠️ 内存上限：过大时（>5000）直接清空（重新开始计）——
+//
+//	宁可重复一次，也不能让它无界增长。
+var (
+	procGuardReportMu sync.Mutex
+	procGuardReported = map[string]bool{}
+)
+
+// rememberProcReport 记录一条已上报标识（带有界）。
+func rememberProcReport(id string) bool {
+	procGuardReportMu.Lock()
+	defer procGuardReportMu.Unlock()
+	if procGuardReported[id] {
+		return false
+	}
+	if len(procGuardReported) > 5000 {
+		procGuardReported = map[string]bool{}
+	}
+	procGuardReported[id] = true
+	return true
 }

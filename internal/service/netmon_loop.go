@@ -30,12 +30,12 @@ const (
 )
 
 type NicStats struct {
-	Name      string  `json:"name"`
-	Physical  bool    `json:"physical"`
-	RXBytes   uint64  `json:"rx_bytes"`
-	TXBytes   uint64  `json:"tx_bytes"`
-	RXRate    float64 `json:"rx_rate"` // bytes/s
-	TXRate    float64 `json:"tx_rate"`
+	Name     string  `json:"name"`
+	Physical bool    `json:"physical"`
+	RXBytes  uint64  `json:"rx_bytes"`
+	TXBytes  uint64  `json:"tx_bytes"`
+	RXRate   float64 `json:"rx_rate"` // bytes/s
+	TXRate   float64 `json:"tx_rate"`
 }
 
 type ConnStates struct {
@@ -50,14 +50,14 @@ type TopIP struct {
 }
 
 type ConnStats struct {
-	TCPTotal    int        `json:"tcp_total"`
-	UDPTotal    int        `json:"udp_total"`
+	TCPTotal    int          `json:"tcp_total"`
+	UDPTotal    int          `json:"udp_total"`
 	States      []ConnStates `json:"states"`
-	SynRecv     int        `json:"syn_recv"`
-	Established int        `json:"established"`
-	TimeWait    int        `json:"time_wait"`
-	TopIPs      []TopIP    `json:"top_ips"`
-	TopPorts    []TopPort  `json:"top_ports"`
+	SynRecv     int          `json:"syn_recv"`
+	Established int          `json:"established"`
+	TimeWait    int          `json:"time_wait"`
+	TopIPs      []TopIP      `json:"top_ips"`
+	TopPorts    []TopPort    `json:"top_ports"`
 }
 
 type TopPort struct {
@@ -66,9 +66,9 @@ type TopPort struct {
 }
 
 type Alert struct {
-	Time  string `json:"time"`
-	Level string `json:"level"`
-	Title string `json:"title"`
+	Time   string `json:"time"`
+	Level  string `json:"level"`
+	Title  string `json:"title"`
 	Detail string `json:"detail"`
 }
 
@@ -89,9 +89,9 @@ var (
 	nicCacheMu    sync.Mutex
 	nicPrev       = map[string]NicStats{}
 	nicCacheTime  time.Time
-	connCacheMu    sync.Mutex
-	connCacheTime  time.Time
-	connCache      *ConnStats
+	connCacheMu   sync.Mutex
+	connCacheTime time.Time
+	connCache     *ConnStats
 	frpsCacheTime time.Time
 	frpsCache     map[string]interface{}
 	frpsCacheMu   sync.Mutex
@@ -381,6 +381,12 @@ func CheckAlerts(conn ConnStats, nics []NicStats) []Alert {
 			merged = merged[:50]
 		}
 		_ = SaveAlerts(merged)
+		// v3.11.0：推送到 PostSup 消息中心（非阻塞）。
+		// ⚠️ 只上报 newAlerts（本轮新增），不上报 merged，
+		//    否则每轮把历史 50 条重发一遍。
+		for _, a := range newAlerts {
+			Report(netmonReportLevel(a.Level), "defender.netmon", a.Title, a.Detail)
+		}
 	}
 	return newAlerts
 }
@@ -417,8 +423,8 @@ func SampleHistory() HistoryPoint {
 		}
 		if dt > 1.0 { // 跨采样周期（≥1s）才计算速率，避免 dt≈0 产生 0
 			if p, ok := histPrev[nic]; ok {
-				rx += maxF(0, float64(v.RXBytes-p.RXBytes))/dt
-				tx += maxF(0, float64(v.TXBytes-p.TXBytes))/dt
+				rx += maxF(0, float64(v.RXBytes-p.RXBytes)) / dt
+				tx += maxF(0, float64(v.TXBytes-p.TXBytes)) / dt
 			}
 		}
 		histPrev[nic] = v

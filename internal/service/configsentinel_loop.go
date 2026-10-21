@@ -386,6 +386,17 @@ func runSentinelOnce() {
 				}
 			}
 			sentinel.Records = append(sentinel.Records, *rec)
+			// v3.11.0：上报到 PostSup 消息中心。
+			//
+			// ⚠️⚠️ 必须**排除 read-fail**：那是"文件读不到"（权限不足），不是攻击特征。
+			//   handler/configsentinel.go:24 早就有同样的过滤（r.Rules[0] != "read-fail"）——
+			//   本处沿用同一判据，否则每次启动都会把 4 个"读不到"的文件当成
+			//   err 级攻击告警推进消息中心（实测踩中：一次启动刷 4 条假告警）。
+			// ⭐ 判据：**告警是为了让人行动；不可行动的信息不该占用告警位**。
+			if len(rec.Rules) > 0 && rec.Rules[0] != "read-fail" {
+				Report("err", "defender.sentinel", "配置哨兵命中："+rec.File,
+					"命中规则："+strings.Join(rec.Rules, ", ")+"  时间："+rec.Time)
+			}
 		}
 	}
 	if len(sentinel.Records) > sentinelMaxRecords {

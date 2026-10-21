@@ -31,6 +31,10 @@ func isRelaySelf() bool {
 
 // notifyBan 封禁通知：执行用户配置的命令，注入 BAN_* 环境变量。
 func notifyBan(ip, reason, location, when string) {
+	// v3.11.0：同时推送到 PostSup 消息中心（与 NotifyCmd 并存，不替代）。
+	// ⚠️ Report 是非阻塞的（只往有界队列投），不会拖慢封禁动作本身。
+	Report("warn", "defender.ban", "封禁 IP "+ip+"："+reason,
+		"时间："+when+"\n地点："+location)
 	cmd := Conf().NotifyCmd
 	if strings.TrimSpace(cmd) == "" {
 		return
@@ -51,7 +55,7 @@ func notifyBan(ip, reason, location, when string) {
 // 背景：defender 与 fail2ban 是两套独立封禁体系，白名单互不相通——
 // 曾出现"自己人 IP 被 frps-ssh 按高频连接误封"（20260829 事件）。
 // 双保险：1) fail2ban-client 运行时 addignoreip（立即生效）；
-//         2) jail 配置文件持久化（防 fail2ban 重启丢失），仅处理含 ignoreip 行的 conf。
+//  2. jail 配置文件持久化（防 fail2ban 重启丢失），仅处理含 ignoreip 行的 conf。
 func syncWhitelistToF2B(whitelist []string) {
 	if len(whitelist) == 0 {
 		return
