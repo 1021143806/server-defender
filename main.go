@@ -1,4 +1,11 @@
-// Server Defender — 服务器安全与自愈中心 (Go 版 v3.8.1)
+// Server Defender — 服务器安全与自愈中心 (Go 版)
+// v3.9.0: 修复「归属地查询失败被当成境外」导致国内 IP 永久误封——geo 引入三态 Known
+//
+//	区分「查询确认」与「查询失败」；未确认结果不落盘（此前失败结论写缓存后读优先、
+//	永不重查，一次抖动即永久误封，事故 IP 36.23.226.29）；移除两处「查不到就封」；
+//	超时 3s→8s + 双重试。新增白名单通配/CIDR（36.23.x.x 承载手机流量等动态段）。
+//	版本号改编译期注入，不再硬编码于此文件。
+//
 // v3.8.1: 修复 ProcTrace 自身吃 CPU —— loadAuditExecs 调 ausearch 时未加时间窗，
 //
 //	会全量扫描 /var/log/audit 下全部轮转文件（本机实测 50 个 ≈ 988MB），
@@ -70,6 +77,10 @@ import (
 
 //go:embed internal/static
 var staticFS embed.FS
+
+// version 由构建期注入（ldflags -X main.version），唯一手工入口是 capsule.toml 的 version。
+// 未注入时回退 "dev"，便于识别非正式构建；不在源码中硬编码版本号（dev-principles §8）。
+var version = "dev"
 
 func main() {
 	// 前台运行直到收到退出信号；后台协程由 context 控制。
@@ -233,7 +244,7 @@ func main() {
 		port = "8899"
 	}
 	addr := "0.0.0.0:" + port
-	fmt.Println("[server-defender] v3.8.4 Go 版启动，监听", addr)
+	fmt.Println("[server-defender]", version, "Go 版启动，监听", addr)
 	if err := http.ListenAndServe(addr, mux); err != nil {
 		fmt.Println("[main] server err:", err)
 		os.Exit(1)

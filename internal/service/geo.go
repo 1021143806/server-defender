@@ -17,9 +17,15 @@ import (
 )
 
 // GeoInfo 与 Python netmon/geo 返回结构对齐。
+//
+// Known 是三态判定的载体（20260916 引入）：区分「查询确认了归属地」与
+// 「查询失败/上游无数据」。此前两者共用 IsCN=false 表达，导致一次查询失败
+// 就被下游当成「境外」而永久封禁（36.23.226.29 误封事故）。
+// 契约：Known=false 时 IsCN 无意义，调用方不得据此判定境外。
 type GeoInfo struct {
 	IP       string `json:"ip"`
 	IsCN     bool   `json:"is_cn"`
+	Known    bool   `json:"known"`
 	Country  string `json:"country"`
 	Location string `json:"location"`
 	ISP      string `json:"isp"`
@@ -28,7 +34,9 @@ type GeoInfo struct {
 var (
 	geoCacheFile = filepath.Join(dataDir(), "geo_cache.json")
 	geoMu        sync.Mutex
-	geoClient    = &http.Client{Timeout: 3 * time.Second}
+	// geoClient 超时 3s→8s（20260916）：3s 对跨境访问 pconline 过紧，
+	// 超时即落入 fail-close 兜底被判「境外」，是 36.23 误封的触发条件之一。
+	geoClient = &http.Client{Timeout: 8 * time.Second}
 )
 
 // dataDir 返回运行时数据目录。
@@ -68,7 +76,7 @@ func isPrivateOrLoopback(ipStr string) bool {
 // QueryGeo 解析 IP 归属地：内存缓存 → 磁盘缓存 → 远程多源降级。
 func QueryGeo(ip string) GeoInfo {
 	if isPrivateOrLoopback(ip) {
-		return GeoInfo{IP: ip, IsCN: true, Country: "局域网/回环", Location: "本地", ISP: "Local"}
+		return GeoInfo{IP: ip, IsCN: true, Known: true, Country: "局域网/回环", Location: "本地", ISP: "Local"}
 	}
 	if e, ok := geoMem.Load(ip); ok {
 		if en := e.(geoEntry); time.Now().Before(en.exp) {
@@ -102,14 +110,22 @@ type geoEntry struct {
 
 var geoMem sync.Map
 
+// geoRemoteFn 是 queryGeoRemote 的可替换钩子：默认指向真实远程查询（生产路径），
+// 测试中替换为固定返回，使「缓存写入策略」能在不触网的前提下被断言。
+var geoRemoteFn = queryGeoRemote
+
 func queryGeoDisk(ip string) GeoInfo {
 	// 读共享的单例缓存
 	info, ok := readGeoCache(ip)
 	if ok {
 		return info
 	}
-	result := queryGeoRemote(ip)
-	saveGeoCache(ip, result)
+	result := geoRemoteFn(ip)
+	// 仅缓存「已确认」的结果。未确认（查询失败）不写盘，否则一次网络抖动会把
+	// 错误结论永久固化，此后读缓存优先、永不重查（20260916 误封的固化路径）。
+	if result.Known {
+		saveGeoCache(ip, result)
+	}
 	return result
 }
 
@@ -141,22 +157,30 @@ func saveGeoCache(ip string, g GeoInfo) {
 	}
 }
 
-// queryGeoRemote 依次尝试多个归属地接口，全部失败时保守判定为中国(不误伤)。
+// queryGeoRemote 依次尝试多个归属地接口。
+// 全部失败时返回 Known=false 的「未确认」结果——不再伪装成「境外」：
+// 归属地查不到是「不知道」，不是「是境外」，二者混同会误封国内 IP（20260916 事故）。
 func queryGeoRemote(ip string) GeoInfo {
 	// 1. pconline (whois.pconline.com.cn, GBK 编码, 国内快)
-	if txt, err := httpGet("https://whois.pconline.com.cn/ipJson.jsp?ip=" + ip + "&json=true"); err == nil {
-		if g, ok := parsePconline(ip, txt); ok {
-			return g
+	// 重试 1 次：单次超时不足以判死（与 frps-ssh 探测「不知道≠不是」同一教训）。
+	for attempt := 0; attempt < 2; attempt++ {
+		if txt, err := httpGet("https://whois.pconline.com.cn/ipJson.jsp?ip=" + ip + "&json=true"); err == nil {
+			if g, ok := parsePconline(ip, txt); ok {
+				return g
+			}
 		}
 	}
 	// 2. ip-api.com (中文)
-	if txt, err := httpGet("http://ip-api.com/json/" + ip + "?lang=zh-CN"); err == nil {
-		if g, ok := parseIPAPI(ip, txt); ok {
-			return g
+	for attempt := 0; attempt < 2; attempt++ {
+		if txt, err := httpGet("http://ip-api.com/json/" + ip + "?lang=zh-CN"); err == nil {
+			if g, ok := parseIPAPI(ip, txt); ok {
+				return g
+			}
 		}
 	}
-	// 3. 兜底：fail-close——查询失败按未知境外处理（封禁场景宁严勿漏；白名单IP在调用方已提前豁免）
-	return GeoInfo{IP: ip, IsCN: false, Country: "未知", Location: "归属地未识别", ISP: ""}
+	// 3. 兜底：Unknown——三态中的「不知道」。Known=false，调用方据此跳过封禁判定，
+	//    并依赖「未确认结果不写缓存」在下一轮重试。
+	return GeoInfo{IP: ip, IsCN: false, Known: false, Country: "未知", Location: "归属地未识别", ISP: ""}
 }
 
 func httpGet(url string) (string, error) {
@@ -198,9 +222,9 @@ func parsePconline(ip, raw string) (GeoInfo, bool) {
 		if loc == "" {
 			loc = "中国"
 		}
-		return GeoInfo{IP: ip, IsCN: true, Country: "中国", Location: loc, ISP: addr}, true
+		return GeoInfo{IP: ip, IsCN: true, Known: true, Country: "中国", Location: loc, ISP: addr}, true
 	}
-	return GeoInfo{IP: ip, IsCN: false, Country: "境外", Location: normalizeForeignRegion(addr), ISP: addr}, true
+	return GeoInfo{IP: ip, IsCN: false, Known: true, Country: "境外", Location: normalizeForeignRegion(addr), ISP: addr}, true
 }
 
 // normalizeForeignRegion 将境外归属地压缩为「国家（一级行政区）」粒度。
@@ -266,7 +290,7 @@ func parseIPAPI(ip, raw string) (GeoInfo, bool) {
 	if loc == "" {
 		loc = strings.TrimSpace(d.Country + " " + d.RegionName + " " + d.City)
 	}
-	return GeoInfo{IP: ip, IsCN: isCN, Country: d.Country, Location: loc, ISP: d.ISP}, true
+	return GeoInfo{IP: ip, IsCN: isCN, Known: true, Country: d.Country, Location: loc, ISP: d.ISP}, true
 }
 
 // gbkToUTF8 真正的 GBK→UTF-8 转换（x/text GBK 解码器）。

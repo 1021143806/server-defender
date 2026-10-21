@@ -29,6 +29,10 @@ import (
 //     ② provider-raw-ip：provider baseURL 指向公网 IP 的非标端口裸 HTTP；
 //     ③ risky-key：凭据文件出现 sk-dsh2shell 类可疑 key（只记 key 名，不落值）；
 //     ④ approval-never：审批/安全开关被翻成 never。
+//     ⑤ cron-every-minute：crontab 出现每分钟执行条目（20261021 XMRig 事件新增）；
+//     ⑥ cron-nonsystem-exe：crontab 指向 /tmp /var/tmp /dev/shm /home /root 下可执行文件；
+//     ⑦ cron-random-path：crontab 指向多层随机目录名（generateRandomMultiLevelPath 特征）。
+//        ⑤⑥⑦ 全部来自 20261021 XMRig 木马的实锤 crontab 内容，该木马三条全中。
 //     命中 ①② 且能提取 IP → 经 BanHook 自动封禁（复用 BlockIP 双向+中转机同步）。
 //  B. 出站哨兵：解析 /proc/net/tcp(6) ESTABLISHED，统计本机到公网 IP 非常见
 //     端口的出站连接；同端口连接数≥3 或命中历史 C2 端口即告警（只告警不封，
@@ -47,12 +51,51 @@ const (
 	outboundMaxRecords = 100
 )
 
+// crontab 专属规则（20261021 新增，XMRig 挖矿木马事件复盘产出）。
+// 判据直接来自本次实锤木马的 crontab 内容：
+//   - * * * * /main/app/gitea/data/home/jHhW5QHlX --guard
+//
+// 三条规则分别对应：高频执行 / 可执行文件在非常规目录 / 随机名目录。
+var (
+	// reCronEveryMinute 每分钟执行（* * * * *）。正常运维脚本极少用这个频率；
+	// 木马用它在被 kill 后 60s 内自愈。
+	reCronEveryMinute = regexp.MustCompile(`^\s*\*\s+\*\s+\*\s+\*\s+\*\s+`)
+
+	// reCronNonSystemExe 条目中出现非常规目录路径片段。
+	// 正常运维用 /usr/bin /usr/local/bin /usr/local/sbin 等；
+	// 路径中含 /tmp /var/tmp /dev/shm /home /root = 强可疑。
+	// 注意：不匹配 /main（本机大量自研项目部署于此，属正常）。
+	// 20261021 修正：不要求路径在词首——木马实际路径为
+	//   /main/app/gitea/data/home/jHhW5QHlX
+	// 其中 "/home/" 前面是字母 a 而非空白，加 (^|\s) 会漏判。
+	reCronNonSystemExe = regexp.MustCompile(`(?i)/(tmp|var/tmp|dev/shm|home|root)/`)
+
+	// reCronRandomPath 多层随机目录名（8~12 位纯字母数字）。
+	// 木马用 generateRandomMultiLevelPath 生成，如 /home/xx/jHhW5QHlX。
+	reCronRandomPath = regexp.MustCompile(`/[A-Za-z0-9]{8,12}(/|\s|$)`)
+)
+
 // 默认监控文件（绝对路径；服务以 root 运行，os.UserHomeDir=/root 会落空，
 // dsh 配置实际在 /home/a1/.dsh，20260910 部署首轮回归修正）。
 var sentinelDefaultFiles = []string{
 	"/home/a1/.dsh/settings.yaml",
 	"/home/a1/.dsh/.credentials.yaml",
 	"/home/a1/.dsh/AGENTS.md",
+	// 20261021 新增（XMRig 事件）：crontab 是木马首选持久化点。
+	// 本次木马第一步即覆写 a1 crontab（清空 maibot 业务任务），
+	// 替换为 "* * * * * /main/app/gitea/data/home/jHhW5QHlX --guard"，
+	// 且每分钟重写一次（/var/spool/cron/ 遗留 488 个 #tmp 临时文件）。
+	// 此前哨兵只盯 dsh 配置，对 crontab 完全盲区。
+	// ⚠️ 两个发行版的 crontab 路径不同（20261021 实测）：
+	//   Arch（本机 yilong15pro）：/var/spool/cron/<user>
+	//   Ubuntu（中转机阿里云）  ：/var/spool/cron/crontabs/<user>
+	// 两套都要盯，否则换台机器就漏（本次中转机确实漏了）。
+	"/var/spool/cron/a1",
+	"/var/spool/cron/root",
+	"/var/spool/cron/crontabs/a1",
+	"/var/spool/cron/crontabs/root",
+	"/var/spool/cron/crontabs/ptrel",
+	"/etc/crontab",
 }
 
 // 出站哨兵放行端口：常见明文/基础设施端口，出现不代表异常。
@@ -72,7 +115,7 @@ var knownC2Ports = map[int]bool{9999: true, 5888: true, 4603: true}
 type SentinelRecord struct {
 	Time  string   `json:"time"`
 	File  string   `json:"file"`
-	Rules []string `json:"rules"`      // 命中规则名
+	Rules []string `json:"rules"`        // 命中规则名
 	IP    string   `json:"ip,omitempty"` // 提取到的 C2 IP（已自动封禁）
 	Note  string   `json:"note,omitempty"`
 }
@@ -93,9 +136,9 @@ type SentinelSnapshot struct {
 }
 
 var (
-	sentinelMu      sync.Mutex
-	sentinel        SentinelSnapshot
-	sentinelLoaded  bool
+	sentinelMu     sync.Mutex
+	sentinel       SentinelSnapshot
+	sentinelLoaded bool
 	// BanHook 由 main 注入 handler.BlockIP（避免 service→handler 依赖环）。
 	BanHook func(ip string) (bool, string)
 )
@@ -171,6 +214,28 @@ func scanSentinelFile(path string) *SentinelRecord {
 			hitRules = append(hitRules, "approval-never")
 			note = strings.TrimSpace(line)
 		}
+		// ---- crontab 规则（20261021 新增，仅对 cron 类文件生效，避免误伤其他配置）----
+		if isCronFile(path) && !strings.HasPrefix(strings.TrimSpace(line), "#") {
+			// 每分钟执行本身不足以判恶（自研守护脚本常用），
+			// 须「每分钟 && 路径可疑」同时成立才告警。
+			// 20261021 实测：中转机 * * * * * .../my800-watch.sh 属正常业务，曾被误报。
+			if reCronEveryMinute.MatchString(line) &&
+				(reCronNonSystemExe.MatchString(line) || reCronRandomPath.MatchString(line)) &&
+				!isCronPathAllowlisted(line) &&
+				!containsStr(hitRules, "cron-every-minute") {
+				hitRules = append(hitRules, "cron-every-minute")
+				note = strings.TrimSpace(line)
+			}
+			if reCronNonSystemExe.MatchString(line) && !isCronPathAllowlisted(line) &&
+				!containsStr(hitRules, "cron-nonsystem-exe") {
+				hitRules = append(hitRules, "cron-nonsystem-exe")
+				note = strings.TrimSpace(line)
+			}
+			if reCronRandomPath.MatchString(line) && !containsStr(hitRules, "cron-random-path") {
+				hitRules = append(hitRules, "cron-random-path")
+				note = strings.TrimSpace(line)
+			}
+		}
 	}
 	sum := hex.EncodeToString(h.Sum(nil))
 	old, ok := sentinel.Hashes[path]
@@ -184,11 +249,50 @@ func scanSentinelFile(path string) *SentinelRecord {
 	return &SentinelRecord{Time: now(), File: path, Rules: hitRules, IP: c2IP, Note: note}
 }
 
+// reAcmeSh acme.sh 证书工具（官方安装于 /root/.acme.sh 或 /home/*/.acme.sh）。
+// 它必然以 root crontab 定时续期，是正常运维，须豁免 cron 规则。
+var reAcmeSh = regexp.MustCompile(`\.acme\.sh`)
+
+// cronPathAllowlist 已知合法的「非常规目录」路径片段。
+// 这些程序惯例装在 /root 或 /home 下，不应视为木马：
+//
+//	/root/.acme.sh —— acme.sh 证书续期的标准安装位置（20261021 实测误报）
+var cronPathAllowlist = []string{
+	"/.acme.sh/", "/.local/bin/", "/.cargo/bin/", "/miniconda3/", "/venv/",
+}
+
+// isCronPathAllowlisted 判断该行是否命中已知合法路径（命中则跳过告警）。
+func isCronPathAllowlisted(line string) bool {
+	for _, p := range cronPathAllowlist {
+		if strings.Contains(line, p) {
+			return true
+		}
+	}
+	// 额外：若该行引用的路径本身属于「已知程序的安装目录」也放行。
+	// 20261021 实测：「/root/.acme.sh」/acme.sh --cron 中 /root/ 先被
+	// reCronNonSystemExe 命中，但这是 acme.sh 的官方安装位置，须豁免。
+	if reAcmeSh.MatchString(line) {
+		return true
+	}
+	return false
+}
+
+// isCronFile 判断路径是否属于 crontab 类文件（决定是否套用 cron 规则）。
+// 20261021：cron 规则只对这类文件生效，避免在其他配置文件里误命中。
+func isCronFile(path string) bool {
+	// 兼容 Arch 的 /var/spool/cron/<u> 与 Ubuntu 的 /var/spool/cron/crontabs/<u>。
+	return strings.HasPrefix(path, "/var/spool/cron/") || path == "/etc/crontab" ||
+		strings.HasPrefix(path, "/etc/cron.d/")
+}
+
 // containsStr 复用 usernames_loop.go 同名工具，本文件不再重复定义。
 
 // scanOutbound 统计 ESTABLISHED 出站到公网非白名单端口的连接。
 func scanOutbound() []OutboundRecord {
-	type key struct{ ip string; port int }
+	type key struct {
+		ip   string
+		port int
+	}
 	agg := map[key]int{}
 	for _, p := range []string{"/proc/net/tcp", "/proc/net/tcp6"} {
 		f, err := os.Open(p)

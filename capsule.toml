@@ -3,7 +3,7 @@
 # 契约是构建/校验的**唯一事实源**：scripts/capsule-build.sh 与 deploy/deploy.sh 均据此工作。
 schema  = "psup-capsule/v1"
 app     = "server-defender"
-version = "v3.8.4"
+version = "v3.10.0"
 
 [deploy]
 type         = "go-single"
@@ -41,7 +41,8 @@ secret              = false
 generate_if_absent  = false
 
 [build]
-# 版本注入：本项目未用 -X 注入（版本记录在 app.toml 的 version）。
+# 版本注入：编译期 -X main.version 注入，唯一手工入口是本文件的 version（dev-principles §8）。
 # 前端已 go:embed 进二进制（无需随包静态资源）。
-ldflags = "-s -w"
+ldflags = "-s -w -X main.version={version}"
 cmd     = "."
+

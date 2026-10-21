@@ -3,6 +3,7 @@ package service
 import (
 	"bufio"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -244,7 +245,9 @@ func handleSSHLine(state *UsernamesState, line string, lastSave *time.Time) bool
 	// 1) 公钥成功登录 → 自动白名单
 	if m := reAccept.FindStringSubmatch(line); m != nil {
 		ip := m[2]
-		if !ignoreIP[ip] && !containsStr(state.Whitelist, ip) {
+		// 用 matchWhitelist 判去重：若该 IP 已被通配条目（如 36.23.x.x）覆盖，
+		// 不必再追加一条精确记录，避免白名单被动态 IP 段反复撑大。
+		if !ignoreIP[ip] && !matchWhitelist(state.Whitelist, ip) {
 			state.Whitelist = append(state.Whitelist, ip)
 			fmt.Println("[usernames] auto-whitelist", ip)
 		}
@@ -253,10 +256,16 @@ func handleSSHLine(state *UsernamesState, line string, lastSave *time.Time) bool
 	// 1b) 密码成功登录 → 境外 IP 一律封禁（无论账号密码对不对）
 	if m := reAcceptPass.FindStringSubmatch(line); m != nil {
 		ip := m[2]
-		if ignoreIP[ip] || containsStr(state.Whitelist, ip) {
+		if ignoreIP[ip] || matchWhitelist(state.Whitelist, ip) {
 			return false
 		}
 		geo := QueryGeo(ip)
+		// 未确认归属地时不封（20260916 C1）：查询失败是「不知道」，不是「是境外」。
+		// 二者混同会在一次网络抖动后永久误封国内 IP（36.23.226.29 事故）。
+		if !geo.Known {
+			fmt.Printf("[usernames] geo unknown, skip ban: %s\n", ip)
+			return false
+		}
 		if !geo.IsCN {
 			return banIPOnce(state, ip, "境外IP密码登录成功 ("+geo.Location+")", geo.Location)
 		}
@@ -268,7 +277,7 @@ func handleSSHLine(state *UsernamesState, line string, lastSave *time.Time) bool
 		return false
 	}
 	user, ip := m[1], m[2]
-	if ignoreIP[ip] || containsStr(state.Whitelist, ip) {
+	if ignoreIP[ip] || matchWhitelist(state.Whitelist, ip) {
 		return false
 	}
 	rec, ok := state.IPs[ip]
@@ -306,9 +315,11 @@ func handleSSHLine(state *UsernamesState, line string, lastSave *time.Time) bool
 
 	shouldBan := false
 	reason := ""
-	if geoUnknown(geo) {
-		shouldBan = true
-		reason = "归属地未知IP拦截 (查询失败按境外处理)"
+	// 未确认归属地时不封（20260916 C1）：移除此前的「归属地未知IP拦截」分支——
+	// 它把「不知道」当成一个可封类别，与 frps-ssh 探测「不知道≠不是」是同一教训。
+	// 真实高风险行为（高频爆破/用户名风暴）仍由下方分支独立判定，不受此影响。
+	if !geo.Known {
+		fmt.Printf("[usernames] geo unknown, skip geo-ban: %s\n", ip)
 	} else if !geo.IsCN {
 		shouldBan = true
 		reason = "境外IP拦截 (" + geo.Location + ")"
@@ -322,9 +333,20 @@ func handleSSHLine(state *UsernamesState, line string, lastSave *time.Time) bool
 	return false
 }
 
-// geoUnknown 判定归属地是否查询失败（fail-close：未知按境外封但 reason 单独标注）。
+// geoUnknown 判定归属地是否为「未确认」（查询失败/上游无数据）。
+// 保留供展示层标注使用；封禁判定已改为直接依据 geo.Known（见 handleSSHLine）。
 func geoUnknown(geo GeoInfo) bool {
-	return geo.Country == "未知" || geo.Location == "归属地未识别"
+	return !geo.Known
+}
+
+// banExecutor 把「实际下发封禁」抽成可替换钩子：默认走真实 iptables/ssh（生产路径），
+// 测试中可替换为记录器，避免在测试机上真的改防火墙或 SSH 到中转机。
+// 存在的理由：banIPOnce 的判定路径是本项目最重要的回归面，必须能在无副作用下被断言。
+var banExecutor = func(ip string) {
+	if !isBannedLocal(ip) {
+		banLocal(ip)
+	}
+	syncRelay(ip)
 }
 
 // banIPOnce 封禁一个 IP（去重），下发本机 iptables 并同步中转机。
@@ -341,10 +363,7 @@ func banIPOnce(state *UsernamesState, ip, reason, location string) bool {
 	rec.Banned = true
 	rec.Reason = reason
 	rec.Time = time.Now().Format("2006-01-02 15:04:05")
-	if !isBannedLocal(ip) {
-		banLocal(ip)
-	}
-	syncRelay(ip)
+	banExecutor(ip)
 	fmt.Printf("PERM-BANNED [%s] %s\n", reason, ip)
 	go notifyBan(ip, reason, rec.Location, rec.Time)
 	go collectEvidence(ip, reason)
@@ -358,4 +377,61 @@ func containsStr(list []string, s string) bool {
 		}
 	}
 	return false
+}
+
+// matchWhitelist 判定 IP 是否命中白名单，支持三种写法（20260916 引入）：
+//
+//	精确  115.199.199.246
+//	前缀  36.23.x.x       —— 用于运营商动态 IP 段（如手机流量），避免逐 IP 加白
+//	网段  36.23.226.0/24  —— 标准 CIDR
+//
+// 语义：命中即「永不封禁」，调用方在 handleSSHLine 各分支入口统一豁免。
+// 安全边界：通配是有意放宽（20260916 用户确认采用 36.23.x.x 作为手机卡段）；
+// 因此本函数只做「是否豁免」判定，不承担收紧职责，收紧由调用方规则决定。
+func matchWhitelist(list []string, ip string) bool {
+	if len(list) == 0 || ip == "" {
+		return false
+	}
+	for _, entry := range list {
+		v := strings.TrimSpace(entry)
+		if v == "" {
+			continue
+		}
+		// 精确匹配（含 IPv6 字面量）
+		if v == ip {
+			return true
+		}
+		// CIDR 匹配
+		if strings.Contains(v, "/") {
+			if _, ipnet, err := net.ParseCIDR(v); err == nil && ipnet.Contains(net.ParseIP(ip)) {
+				return true
+			}
+			continue
+		}
+		// 通配匹配：仅支持 a.b.x.x 形式（每段可为字面值或 x/X/*）
+		if matchIPv4Wildcard(v, ip) {
+			return true
+		}
+	}
+	return false
+}
+
+// matchIPv4Wildcard 匹配形如 36.23.x.x 的 IPv4 通配模式。
+// 段数不等或非 IPv4 时返回 false；段内字符只接受十进制数字、x、X、*。
+func matchIPv4Wildcard(pattern, ip string) bool {
+	pParts := strings.Split(pattern, ".")
+	iParts := strings.Split(ip, ".")
+	if len(pParts) != 4 || len(iParts) != 4 {
+		return false
+	}
+	for i := 0; i < 4; i++ {
+		p := pParts[i]
+		if p == "x" || p == "X" || p == "*" {
+			continue
+		}
+		if p != iParts[i] {
+			return false
+		}
+	}
+	return true
 }

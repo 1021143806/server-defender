@@ -16,7 +16,7 @@
 #   --user <运行用户> 指定 supervisor 运行用户；--version 查看脚本版本
 set -euo pipefail
 
-SCRIPT_VERSION="1.0.0"
+SCRIPT_VERSION="1.3.0"
 APP="server-defender"
 BIN="server-defender"          # 运行载体文件名（可与 app 名不同，如 postsup/psupd）
 RUN_USER="root"
