@@ -50,11 +50,12 @@ type reportItem struct {
 }
 
 var (
-	reportOnce  sync.Once
-	reportCh    chan reportItem
-	reportDrop  int64
-	reportDropM sync.Mutex
-	postsupCli  = &http.Client{Timeout: 8 * time.Second}
+	reportOnce    sync.Once
+	heartbeatOnce sync.Once
+	reportCh      chan reportItem
+	reportDrop    int64
+	reportDropM   sync.Mutex
+	postsupCli    = &http.Client{Timeout: 8 * time.Second}
 )
 
 // startReporter 幂等启动上报协程。
@@ -68,6 +69,44 @@ func startReporter() {
 		go func() {
 			for it := range reportCh {
 				sendReport(it)
+			}
+		}()
+	})
+}
+
+// reportHeartbeatInterval 周期心跳间隔。
+//
+// ⚠⚠ 为什么必须有周期心跳（20261113 实踩）：
+//
+//	本模块原来**只在事件发生时**才调 Report()。而 PostSup 侧 CheckSilence
+//	的判定是「30 分钟无**任何上报**即判失联」。两者组合的后果：
+//
+//		只要 30 分钟内没有新事件（本机一切正常），就必然诞生一条
+//		「来源 XXX 已失联」误报。实测：2026-11-13 单日 16 次 offline + 16 次 recovered。
+//
+//	⭐ 判据：**「没上报」与「没出问题」是两件事**。而现有协议用“有没有消息”
+//	   反推“还活着吗”，只要“一切正常”就一字不发 ⇒ 永远分不开。
+//	   心跳就是把“我还在”变成一个**主动事件**。
+//
+// 阈值关系：心跳 10min vs PostSup 失联阈值 30min，**余量 3 倍**
+//
+//	允许连丢 2 次心跳才被判失联——网络抖动、短暂拁伤都不会误报。
+const reportHeartbeatInterval = 10 * time.Minute
+
+// startHeartbeat 启动周期心跳（幂等，重复调用安全）。
+//
+// ⚠️ 上报本身仍走 Report()：所以“未配置 = 关闭”与“kind 白名单”两道闸门依然生效，
+//
+//	无需在这里重复判断。
+func StartHeartbeat() {
+	heartbeatOnce.Do(func() {
+		go func() {
+			t := time.NewTicker(reportHeartbeatInterval)
+			defer t.Stop()
+			for range t.C {
+				// info 级：心跳不占告警位，也不应该让人分心。
+				Report("info", "remote.defender.heartbeat",
+					"server-defender 心跳", "近 10 分钟未产生新事件，本机监控正常运行。")
 			}
 		}()
 	})

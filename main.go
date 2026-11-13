@@ -85,6 +85,12 @@ var version = "dev"
 func main() {
 	// 前台运行直到收到退出信号；后台协程由 context 控制。
 	done := make(chan struct{})
+	// 周期心跳：告知 PostSup「还在」。
+	//
+	// ⚠️ 不能省：本模块只在**事件发生时**上报，而 PostSup 判失联的依据是
+	//   「30 分钟无任何上报」⇒ 一切正常时反而必然诞生失联误报
+	//   （2026-11-13 单日实测 16 次误报）。详见 reporter.go 的 reportHeartbeatInterval。
+	service.StartHeartbeat()
 	go service.UsernamesLoop(done)
 	go service.ReaperLoop(done)
 	go service.HistoryLoop(done)

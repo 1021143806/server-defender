@@ -2,6 +2,33 @@
 
 本项目版本号唯一手工入口：`capsule.toml` 的 `version`（构建期经 ldflags 注入 `main.version`）。
 
+## v3.13.0 — 2026-11-13
+
+新增**周期心跳上报**，修复「来源已失联」误报。
+
+> 现象：2026-11-13 单日产生 16 次「来源 阿里云中转机 已失联」+ 16 次「已恢复上报」。
+> 而中转机本身完全正常（HTTPS 200、端口全通、data 目录仍在写）。
+
+根因：本模块只在**事件发生时**才调 `Report()`，
+而 PostSup 的 `CheckSilence` 判据是「30 分钟无**任何上报** ⇒ 判失联」。
+两者组合的结果是：**只要 30 分钟内没有新事件（即一切正常），就必然产生一次误报**。
+
+⭐ 判据：**「没上报」与「没出问题」是两件事**。
+现有协议用"有没有消息"反推"还活着吗"——只要"一切正常"就一字不发，永远分不开。
+心跳把"我还在"变成一个主动事件。
+
+改动：
+- `reporter.go` 新增 `StartHeartbeat()` + `reportHeartbeatInterval = 10min`
+- 心跳用 `info` 级 + 独立 kind `remote.defender.heartbeat`（不占告警位）
+- 余量 3 倍：PostSup 阈值 30min，允许连丢 2 次心跳仍不误报
+- `main.go` 启动序列接入
+
+守卫：
+- `TestHeartbeatIntervalLeavesMargin`：心跳间隔必须有 ≥2 倍余量
+- `TestHeartbeatUsesInfoLevel`：心跳必须是 info 级（warn/err 会占告警位）
+
+> 同类问题已在 `napcat-guard` 上出现过（同日修复）：
+> 只在事件时上报 ⇒ 稳定在线超 30 分钟必然误报。两处修法一致。
 ## v3.12.0 — 2026-11-13
 
 修复「访问频率异常」告警 3 天 250 条全部来自同一出口 IP 的误报：DSH 前端会话过期后持续
