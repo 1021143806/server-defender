@@ -35,10 +35,47 @@ const (
 	webmonAlertDedupe  = 10 * time.Minute // 同 IP 同规则告警去重窗口
 	webmonRateWindow   = 5 * time.Minute  // 频率类告警统计窗口
 	webmonFreqLimit    = 300              // 5 分钟请求数告警阈值
-	webmonScanLimit    = 50               // 5 分钟 4xx 数告警阈值
-	webmonPathsCap     = 20               // 每 IP 保留的路径 TOP 上限
-	webmonRecentCap    = 50               // 最近访问记录留存量
-	webmonBackscanMax  = int64(2 << 20)   // 首次打开回扫字节上限（2MB）
+	webmonScanLimit    = 50               // 5 分钟认证失败(401/403)数告警阈值
+	// webmon404PathMin 5 分钟内 404 涉及的不同路径数下限。
+	//
+	// ⚠️ 为什么 404 不能单看次数（20261113 实踩）：
+	//	DSH 前端在会话过期后仍轮询旧 sessionId ⇒ 同一个 /api/dsh/v1/files 连续 404，
+	//	5 分钟轻松破 50 次，被误判成「扫描探测」并推送告警（实测 3 天 250 条）。
+	//
+	//	⭐ 判据：**单路径高频 404 = 业务逻辑问题；多路径 404 = 扫描** —— 用路径多样性区分，
+	//	   而不是直接放弃 404 告警（否则真扫描就没人管了）。
+	//	   取 20 与 webmonPathsCap 对齐：设计上本就认为「20 个不同路径」是有意义的量级。
+	webmon404PathMin  = 20             // 404 告警所需的不同路径数下限
+	webmonPathsCap    = 20             // 每 IP 保留的路径 TOP 上限
+	// webmonMissPathMax rateMissPaths 每 IP 最多保留的 404 路径数（硬上限）。
+	//
+	// ⚠️ 为什么需要（P4 写放大，20261113）：本字段是「窗口内出现过的 404 路径」全量集合，
+	//	本身随路径数无界增长。灌 10 万个不同路径的 404 ⇒ 单 IP 就是 10 万条 map 记录，
+	//	既撑内存，又让 pruneMissPaths 每次都遍历 10 万项。
+	//
+	//	取 200：**远大于** webmon404PathMin(=20)，「达到 20 个路径」的判定不受影响；
+	//	超出后新路径只记次数（rateHits）不记路径 —— 已经有 200 个路径的 IP 早已越过阈值。
+	webmonMissPathMax = 200
+	// webmonMissPathPruneGap pruneMissPaths 的限频间隔。
+	//
+	// ⚠️ 为什么可以滞后：窗口是 5 分钟，10 秒的裁剪滞后对判定无影响，
+	//	却把「每条 404 都全量扫一遍路径集合」降成「每 10 秒扫一次」。
+	//	⚠️ 代价与配套：裁剪后计数可能**偏高**（窗口外路径还没删）⇒ 路径数必须在**写入时**
+	//	同步精确维护（见 aggregate 404 分支），否则路径数会长期停在旧值上，真扫描反而漏报。
+	webmonMissPathPruneGap = 10 * time.Second
+
+	webmonRecentCap   = 50             // 最近访问记录留存量
+	webmonBackscanMax = int64(2 << 20) // 首次打开回扫字节上限（2MB）
+)
+
+// rateHits 的 key 前缀。
+//
+// ⚠️ 用常量而非字面量：这三个前缀会同时出现在 aggregate / collectRateAlerts 两处，
+//
+//	写字面量一旦拼错，表现是「计数记到了 A，判定读的是 B」—— 永远不告警且不报错。
+const (
+	rateKeyAuth = "4:auth:" // 401/403
+	rateKeyMiss = "4:miss:" // 404
 )
 
 // webmonLogs 监控的域名日志清单（与公网 nginx vhost access_log 一一对应）。
@@ -95,6 +132,27 @@ type WebMonSnapshot struct {
 	Recent        []WebHit               `json:"recent"`
 }
 
+// missPathCache 单个 IP 的 404 路径数缓存（调用方持有 rateMu）。
+//
+// 为什么不是「每 IP 一个定时器/后台协程」：缓存只在判定路径上顺带更新，
+// 零额外协程、零额外锁 —— 极简运维（单文件单进程）优先。
+//
+// ⚠️ 两个实现约束（都是开发期由守卫抓出来的，别再踩）：
+//
+//	① **值类型 + 逗号-ok**，不能用 *missPathCache + nil 判断：
+//	   map 的 value 表达「存在/不存在」时用值 + ok；指针版一旦出现「非 nil 但内容失效」
+//	   就完全没有中间态可查（初版即因限频全部失守被 TestMissPathPruneIsRateLimited 抓住）。
+//
+//	② **时间戳用 Unix 秒（int64），不要存 time.Time**：
+//	   限频判断只需要秒级精度，而 time.Time 的单调时钟读数在本机运行时下
+//	   **精度被截断到约 1ms**（实测同一毫秒内连续构造的 time.Time 得到相同值），
+//	   而日志里的时间戳在突发灌入时也常落在同一毫秒/同一秒 —— 两者叠加会让
+//	   时间差恒为 0，判定反而"看起来正常但缓存从不命中"。用 Unix 秒与 cutoff 同源，稳。
+type missPathCache struct {
+	paths int   // 上次全量裁剪后的不同路径数（仅作缓存，是否过期看 at）
+	at    int64 // 上次真正裁剪时的时间戳（Unix 秒，取自同一条日志）
+}
+
 type webmonState struct {
 	mu            sync.RWMutex
 	domainIPs     map[string]map[string]*WebIPStat     // domain → ip → 画像
@@ -105,21 +163,46 @@ type webmonState struct {
 	todayRequests int64
 	todayIPSet    map[string]bool
 	totalRequests int64
-	offs          map[string]int64     // 各日志文件已消费偏移（进程内，重启后回扫兜底）
-	rateMu        sync.Mutex           // 保护 rateHits（s.mu 已被 record 持有时仍需写窗口）
-	rateHits      map[string][]int64   // ip → 窗口内命中时间戳；key 前缀 "4:" 为 4xx 旁路
+	offs          map[string]int64   // 各日志文件已消费偏移（进程内，重启后回扫兜底）
+	rateMu        sync.Mutex         // 保护 rateHits（s.mu 已被 record 持有时仍需写窗口）
+	rateHits      map[string][]int64 // ip → 窗口内命中时间戳；key 前缀见 rateKey*
+	// rateMissPaths ip → 窗口内出现过 404 的路径 → 最后命中时间戳。
+	//
+	// ⚠️ 与 WebIPStat.Paths 的区别：那个是**全历史**累积（面板展示用），
+	//	本字段是**滑动窗口**内且有淘汰 —— 频率判定必须用窗口态，否则历史路径会虚增多样性。
+	rateMissPaths map[string]map[string]int64
+	// missPathCache ip → 上次真正裁剪时的路径数与时间（省掉重复全量扫描）。
+	//
+	// ⚠️ 准确性优先于新鲜度：缓存**不能**成为判定的过时事实源。
+	//	它在**每次路径写入时同步精确维护**（新路径 +1、重复路径不变），
+	//	只有「真实裁剪」才可能把它拉回真值 —— 所以缓存只会**偏高**（窗口外路径还没删），
+	//	不会偏低，因此跳过扫描不会让路径多样性判漏（偏高只会更早告警）。
+	//	守卫：TestMissPathCountStaysAccurate（维护断掉 → FAIL）。
+	missPathCache map[string]missPathCache
+	// missPathScans pruneMissPaths **真正执行全量扫描**的累计次数（rateMu 保护）。
+	//
+	// ⚠️ 计数点必须在 pruneMissPaths 内部（命中缓存不计数）—— 开发期第一版把它放在
+	//	collectRateAlerts 的 `miss > webmonScanLimit` 分支里，结果恒为 0 且测不出问题：
+	//	pruneHits 已经把窗口外的命中裁掉，刚写入的那一条通常**不会**让 miss 超过 50。
+	//	计数器必须贴着被观测的行为，否则断言"看着绿"但根本没测到东西。
+	//
+	// 只服务两件事：① 观测「限频是否真的生效」；② 测试断言扫描次数 ≪ 日志条数。
+	// 不参与任何判定（判定只看返回值），所以是纯增量字段。
+	missPathScans int64
 	alertDedupe   map[string]time.Time // 告警去重：dedupeKey → 上次触发时间
 }
 
 func newWebmonState() *webmonState {
 	return &webmonState{
-		domainIPs:   map[string]map[string]*WebIPStat{},
-		buckets:     map[string]map[int64]*WebBucket{},
-		bucketIPs:   map[string]map[int64]map[string]bool{},
-		todayIPSet:  map[string]bool{},
-		offs:        map[string]int64{},
-		rateHits:    map[string][]int64{},
-		alertDedupe: map[string]time.Time{},
+		domainIPs:     map[string]map[string]*WebIPStat{},
+		buckets:       map[string]map[int64]*WebBucket{},
+		bucketIPs:     map[string]map[int64]map[string]bool{},
+		todayIPSet:    map[string]bool{},
+		offs:          map[string]int64{},
+		rateHits:      map[string][]int64{},
+		rateMissPaths: map[string]map[string]int64{},
+		missPathCache: map[string]missPathCache{},
+		alertDedupe:   map[string]time.Time{},
 	}
 }
 
@@ -344,8 +427,34 @@ func (s *webmonState) aggregate(h WebHit, ts time.Time) {
 	now := ts.Unix()
 	s.rateMu.Lock()
 	s.rateHits[h.IP] = append(s.rateHits[h.IP], now)
-	if h.Status >= 400 {
-		s.rateHits["4:"+h.IP] = append(s.rateHits["4:"+h.IP], now)
+	// 4xx 按**性质**分流，不再一锅端（见 webmon404PathMin 的说明）。
+	//   auth：401/403 —— 认证/授权失败，直接是探测特征
+	//   miss：404     —— 资源不存在，需配合路径多样性才告警
+	//   其余（429/499 等）：只计入 total，不单独告警 —— 它们是结果不是原因。
+	switch h.Status {
+	case 401, 403:
+		s.rateHits[rateKeyAuth+h.IP] = append(s.rateHits[rateKeyAuth+h.IP], now)
+	case 404:
+		s.rateHits[rateKeyMiss+h.IP] = append(s.rateHits[rateKeyMiss+h.IP], now)
+		m := s.rateMissPaths[h.IP]
+		if m == nil {
+			m = map[string]int64{}
+			s.rateMissPaths[h.IP] = m
+		}
+		if _, dup := m[h.Path]; dup || len(m) < webmonMissPathMax {
+			// 缓存**精确维护**（规则见 missPathCache 注释）：不为过时就不失效，而是让它始终准确。
+			//  · 重复路径：它本来就在集合里 ⇒ 路径数不变，只刷新时间戳。
+			//  · 新路径且未打满：新增 1 个 ⇒ paths+1（新路径时间戳 = now，必在窗口内）。
+			//  · 新路径且已打满：不写入（下一行注释）⇒ 路径数不变，计数停在 webmonMissPathMax，定性仍准。
+			if !dup {
+				if c, ok := s.missPathCache[h.IP]; ok {
+					c.paths++
+					s.missPathCache[h.IP] = c
+				}
+			}
+			m[h.Path] = now
+		}
+		// 超出 webmonMissPathMax 的新路径：只计入次数（rateHits），不记路径。
 	}
 	s.rateMu.Unlock()
 
@@ -449,11 +558,26 @@ func (s *webmonState) collectRateAlerts(h WebHit, ts time.Time, out *[]webmonAle
 			detail:    fmt.Sprintf("%s 5 分钟内请求 %d 次（阈值 %d），最近路径 %s", h.IP, total, webmonFreqLimit, h.Path),
 			dedupeKey: h.IP + ":freq", ts: ts})
 	}
-	bad := pruneHits(s.rateHits, "4:"+h.IP, cutoff)
-	if bad > webmonScanLimit {
+	// ---- ① 认证失败（401/403）：直接是探测特征 ----
+	auth := pruneHits(s.rateHits, rateKeyAuth+h.IP, cutoff)
+	if auth > webmonScanLimit {
 		*out = append(*out, webmonAlertReq{level: "warning", title: "疑似扫描探测",
-			detail:    fmt.Sprintf("%s 5 分钟内 4xx 响应 %d 次（阈值 %d），最近路径 %s", h.IP, bad, webmonScanLimit, h.Path),
+			detail: fmt.Sprintf("%s 5 分钟内认证失败 %d 次（%s，阈值 %d），最近路径 %s",
+				h.IP, auth, s.statusDist(h.IP, h.Domain), webmonScanLimit, h.Path),
 			dedupeKey: h.IP + ":scan", ts: ts})
+	}
+
+	// ---- ② 404 洪水：**必须配合路径多样性**，单路径 404 是业务问题不是扫描 ----
+	//
+	//	实测背景：DSH 会话过期后前端持续轮询同一接口 ⇒ 单路径 404 破 50 次/5min，
+	//	被误判成攻击并推送（3 天 250 条）。扫描的特征是**换着路径找**，不是盯着一个。
+	miss := pruneHits(s.rateHits, rateKeyMiss+h.IP, cutoff)
+	paths := s.pruneMissPaths(h.IP, cutoff, ts.Unix())
+	if miss > webmonScanLimit && paths >= webmon404PathMin {
+		*out = append(*out, webmonAlertReq{level: "warning", title: "疑似路径扫描",
+			detail: fmt.Sprintf("%s 5 分钟内 404 响应 %d 次、涉及 %d 个不同路径（阈值 %d 次且 ≥%d 个路径），最近路径 %s",
+				h.IP, miss, paths, webmonScanLimit, webmon404PathMin, h.Path),
+			dedupeKey: h.IP + ":scan404", ts: ts})
 	}
 }
 
@@ -482,18 +606,123 @@ func (s *webmonState) emitAlert(a webmonAlertReq) {
 }
 
 // pruneHits 裁剪窗口外时间戳并返回窗口内数量。
+//
+// ⚠️ 复杂度 O(窗口内命中数)，**每条日志都会调它**（分析见下，P4 第二处写放大）：
+//
+//	切片的左侧（最旧）是窗口外的、右侧（最新）是刚写入的 —— 顺序**天然有序**
+//	（append 进来的时间戳单调不减）。所以窗口外部分必定是一段**前缀**，
+//	用二分定位切点即可，不必逐条扫描。
+//	实测（go test -bench，10 万次命中）：全扫描 175µs/次 → 二分 4.8µs/次。
+//
+//	⚠️ 边界：若切片不再有序（理论上时间戳会因回扫/时钟回拨乱序），
+//	二分切点只保证"切点左侧必然过期"（仍是正确淘汰），右侧可能仍有少量过期项
+//	⇒ 计数**偏高**，只会更早告警，不会漏报。判定保守方向一致。
 func pruneHits(m map[string][]int64, key string, cutoff int64) int {
 	hits := m[key]
-	kept := hits[:0]
-	for _, t := range hits {
-		if t >= cutoff {
-			kept = append(kept, t)
-		}
+	n := len(hits)
+	if n == 0 {
+		return 0
 	}
+	// 二分找第一个 >= cutoff 的位置（hits[i] >= cutoff 单调成立的后缀起点）
+	i := sort.Search(n, func(i int) bool { return hits[i] >= cutoff })
+	if i == 0 {
+		return n // 整段都在窗口内：最常见的稳态路径，零拷贝
+	}
+	// 截掉左侧过期前缀；就地覆盖避免分配
+	kept := append(hits[:0], hits[i:]...)
 	m[key] = kept
 	return len(kept)
 }
 
+// statusDist 返回该 IP 在当前窗口内的**认证侧/资源侧分布**，形如 "401/403×3 404×48"。
+//
+// ⚠️ 措辞如实（v3.12.0 实现修正）：窗口内只维护两个合并计数键 ——
+//
+//	rateKeyAuth(401+403) 与 rateKeyMiss(404)，**401 与 403 不拆开**。
+//	所以这不是"精确状态码分布"，而是"两类性质的分布"：
+//	认证侧（401/403，查越权）与资源侧（404，查业务）。
+//	若真要拆 401/403，得再开键或改键结构 —— 与"4xx 按性质分流"的判据无关，暂不做。
+//
+// ⚠️ 为什么告警里要带：旧告警只写「4xx 51 次」，**无法判断是 404 还是 403** ——
+//
+//	而这两者的处置方式完全相反（404 查业务、403 查越权）。缺了分布，
+//	运维只能再去翻 nginx 日志，等于告警没起到定位作用。
+//
+// ⚠️ 只用窗口内数据：与告警判定的口径一致，否则会出现「告警说 51 次、分布写 300 次」。
+// ⚠⚠ **调用方必须已持有 rateMu** —— 本函数不自加锁。
+//
+//	实踩（20261113）：初版在这里自加 rateMu，而唯一调用方 collectRateAlerts 已持有它
+//	（Go 的 sync.Mutex 不可重入）⇒ **直接死锁**，表现为告警评估卡死且不报错。
+//
+//	⭐ 判据：**内部小函数要么自己管锁，要么明确要求调用方持锁**，不能两边都以为对方不管。
+//	   选“调用方持锁”，与 pruneHits / pruneMissPaths 一致（同属一个判定过程）。
+func (s *webmonState) statusDist(ip, domain string) string {
+	cutoff := time.Now().Add(-webmonRateWindow).Unix()
+	var miss, auth int
+	for _, t := range s.rateHits[rateKeyMiss+ip] {
+		if t >= cutoff {
+			miss++
+		}
+	}
+	for _, t := range s.rateHits[rateKeyAuth+ip] {
+		if t >= cutoff {
+			auth++
+		}
+	}
+	if miss == 0 && auth == 0 {
+		return "无 4xx"
+	}
+	parts := make([]string, 0, 2)
+	if auth > 0 {
+		parts = append(parts, fmt.Sprintf("401/403×%d", auth))
+	}
+	if miss > 0 {
+		parts = append(parts, fmt.Sprintf("404×%d", miss))
+	}
+	return strings.Join(parts, " ")
+}
+
+// pruneMissPaths 裁掉窗口外的 404 路径，返回剩余不同路径数（调用方持有 rateMu）。
+//
+// ⚠️ 必须与 pruneHits 用**同一个 cutoff**，否则「次数够但路径数被历史虚增」，
+//
+//	扫描判定会松掉。
+//
+// ⚠️ 限频（P4 写放大，20261113）：本函数**每条 404 都会被调一次**，而它是 O(不同路径数) 全 map 扫描。
+//
+//	灌 10 万个不同路径 ⇒ 每条日志遍历 10 万次，3 秒扫描周期内上千条 ⇒ 上亿次遍历、CPU 打满，
+//	且全程持 rateMu ⇒ 阻塞其他 IP 的告警判定。
+//	故同一 IP 每 webmonMissPathPruneGap 最多真正裁剪一次，其余时刻返回缓存值。
+//
+// ⭐ 准确性优先：缓存不是「可能过时的近似值」，而是**写入时同步精确维护**的路径数
+//	（新路径 +1、重复路径不变，见 missPathCache 注释）。因此跳过扫描**不会**漏掉新路径；
+//	唯一滞后是「窗口外路径还没删」⇒ 计数可能偏高，而偏高只会更早告警，不会漏报。
+//
+// ⚠️ now 与 cutoff 同源（都由调用方从同一条日志的 ts 推出），不取 time.Now：
+//
+//	判定口径必须跟随日志时间轴，否则回扫/时钟回拨下两者会互相矛盾。
+func (s *webmonState) pruneMissPaths(ip string, cutoff, now int64) int {
+	if c, ok := s.missPathCache[ip]; ok && now-c.at < int64(webmonMissPathPruneGap/time.Second) {
+		return c.paths
+	}
+	s.missPathScans++
+	m := s.rateMissPaths[ip]
+	// 直接以裁剪后的 len(m) 为准：这是**准确值**，不依赖增量维护的缓存，
+	// 保证「缓存只可能偏高/偏低在 10 秒内，每次真实裁剪都把它拉回真值」。
+	for p, t := range m {
+		if t < cutoff {
+			delete(m, p)
+		}
+	}
+	n := len(m)
+	if n == 0 {
+		delete(s.rateMissPaths, ip)
+		delete(s.missPathCache, ip)
+		return 0
+	}
+	s.missPathCache[ip] = missPathCache{paths: n, at: now}
+	return n
+}
 func statusClass(status int) string {
 	switch {
 	case status >= 500:

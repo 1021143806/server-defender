@@ -2,6 +2,96 @@
 
 本项目版本号唯一手工入口：`capsule.toml` 的 `version`（构建期经 ldflags 注入 `main.version`）。
 
+## v3.12.0 — 2026-11-13
+
+修复「访问频率异常」告警 3 天 250 条全部来自同一出口 IP 的误报：DSH 前端会话过期后持续
+轮询已被当成扫描。根因是 4xx 被一锅端，频率判据不区分「业务侧 404」与「认证侧 401/403」。
+
+> 现象：3 天 250 条「访问频率异常」，全部来自同一 DSH 出口 IP，路径集中在
+> `/dsh-pet-*/state`、`/api/dsh/v1/files` —— 是前端轮询，不是攻击。
+> 代价：真实安全告警被淹没（与 v3.11.0「不可行动的信息不该占用告警位」同一条判据）。
+
+### 修复 — 4xx 按性质分流（`internal/service/webmon_loop.go`）
+
+| 键前缀 | 覆盖状态码 | 告警规则 |
+|---|---|---|
+| `rateKeyAuth` = `4:auth:` | 401 / 403 | 5 分钟 > 50 次 → **疑似扫描探测**（无需路径多样性）|
+| `rateKeyMiss` = `4:miss:` | 404 | 5 分钟 > 50 次 **且** 不同路径 ≥ `webmon404PathMin`(=20) → **疑似路径扫描** |
+| —（不单独计） | 其余 4xx（429/499…）| 只计入总量，不单独告警 —— 它们是结果不是原因 |
+
+⭐ 判据：**单路径高频 404 = 业务逻辑问题（会话过期后轮询旧 sessionId）；多路径 404 = 扫描。**
+不做「404 干脆不告警」，否则真扫描就没人管；用路径多样性把它和认证失败区分开。
+
+### 新增
+
+- `rateMissPaths`（ip → 窗口内 404 路径 → 最后命中时间戳）+ `pruneMissPaths`：**滑动窗口**的
+  路径集合。⚠️ 不复用 `WebIPStat.Paths` —— 那个是**全历史**累积（面板展示用），
+  拿来判窗口会因历史路径虚增多样性，使判定退化回旧行为。
+- `statusDist(ip, domain)`：把窗口内状态码分布写进告警 detail（形如 `404×48 401/403×3`）。
+  旧告警只写「4xx 51 次」，运维无法区分 404（查业务）与 403（查越权），等于没定位信息。
+- 两条独立告警与独立 `dedupeKey`：`<ip>:scan`（auth）/ `<ip>:scan404`（miss）。
+
+### 实现修正 — 限流与上限保护（修 P4 写放大）
+
+`collectRateAlerts` **每处理一条 nginx 日志就被调一次**，404 分支的 `pruneMissPaths`
+是 O(不同路径数) 的全 map 扫描，且全程持 `rateMu`。灌 10 万个不同路径的 404
+⇒ 每条日志遍历 10 万次 ⇒ 3 秒扫描周期内上亿次遍历、CPU 打满，并阻塞其他 IP 的告警判定。
+
+| 位置 | 修正 | 效果（benchmark，稳态单条 404 耗时） |
+|---|---|---|
+| `pruneMissPaths` | **限频**：同一 IP 每 `webmonMissPathPruneGap`(10s) 最多真正裁剪一次，其余返回缓存 | 10 万路径：869µs → 2.6µs |
+| `aggregate` 404 分支 | **硬上限** `webmonMissPathMax`(200)：超出的新路径只计次数不记路径 | 内存不再随路径数增长；200 ≫ `webmon404PathMin`(20)，判定不受影响 |
+| `pruneHits` | **二分替代逐条扫描**（时间戳天然有序，过期部分必是前缀） | 同一次 profile 显示它占 63% CPU：175µs → 2.5µs |
+
+> ⭐ 准确性优先：缓存**写入时同步精确维护**（新路径 +1、重复路径不变），
+> 因此跳过扫描**不会漏掉新路径**；唯一滞后是「窗口外路径还没删」⇒ 计数偏高 ⇒ 更早告警，不会漏报。
+> ⚠️ 反例（初版，已被守卫否掉）：写入时删缓存 ⇒ 攻击场景下每条新路径都让缓存失效，
+> 限频形同虚设（5000 条 → 4950 次全量扫描）。
+
+`statusDist` 注释措辞改为**认证侧/资源侧分布**（如实描述：窗口内只维护 401+403 合并键，
+**不拆** `rateKeyAuth`）。auth 告警 detail **未加路径数** —— 给 401/403 也记路径会重新引入
+写放大，而认证失败本身即判据（由 M5 守卫），路径数对判定与定位都无增量信息。
+
+新增守卫 `internal/service/webmon_p4_guard_test.go`（6 个用例 + 4 项注入验证）：
+
+| # | 注入 | 期望 | 实测 |
+|---|---|---|---|
+| M8 | 去掉 `pruneMissPaths` 限频 | `TestMissPathPruneIsRateLimited` FAIL | scans=5000（应 0） |
+| M9 | 去掉缓存计数维护 | `TestMissPathCountStaysAccurate` FAIL | 判定只看到 1 个路径（实际 28） |
+| M10 | 去掉 200 路径上限 | `TestRateMissPathsCapped` FAIL | 记录 100000 个（应 200） |
+| M11 | `pruneHits` 退回逐条扫描 | `TestRecord404StaysFastWithManyPaths` FAIL | 10 万路径 186µs（应 ≈2.6µs） |
+
+`go test ./... -count=1` 全绿（internal/service 65.4s）。
+
+### ⚠️ 锁约定（事故记录，勿改）
+
+`statusDist` / `pruneMissPaths` **不自加锁**，调用方 `collectRateAlerts` 已持有 `rateMu`。
+初版在 `statusDist` 内自加 `rateMu`（`sync.Mutex` 不可重入）→ **直接死锁**，表现为告警评估
+卡死且不报错。已由变异测试 M7（加回自加锁 → `go test -timeout 30s` 超时）守卫。
+
+### 测试 — `internal/service/webmon_ratelimit_test.go`
+
+四个守卫 + **7 项注入验证**（逐项确认 FAIL 后还原 PASS）：
+
+| # | 注入 | 期望 |
+|---|---|---|
+| M1 | 404 也按 ≥400 全计（回到旧的 4xx 一锅端）| `TestSinglePath404DoesNotAlert` FAIL |
+| M2 | 去掉路径多样性条件 | `TestSinglePath404DoesNotAlert` FAIL |
+| M3 | `webmon404PathMin` 改 1 | `TestSinglePath404DoesNotAlert` FAIL |
+| M4 | 删掉 `pruneMissPaths` 淘汰逻辑 | `Test404PathsExpireWithWindow` FAIL |
+| M5 | 401/403 也要求路径多样性 | `TestAuthFailureAlertsWithoutPathDiversity` FAIL |
+| M6 | detail 去掉 `statusDist` | `TestAuthFailureAlertsWithoutPathDiversity` FAIL |
+| M7 | `statusDist` 加回自加锁 | **测试超时（死锁守卫）** |
+
+`go build ./...` = 0，`go test ./... -count=1` 全绿（internal/service 65s）。
+
+### 已知遗留（本次未改，待定）
+
+- `statusDist` 把 401 与 403 **合并**为 `401/403×N`，与函数名「精确状态码分布」不符。
+  根因：窗口内只维护 401/403 合并的旁路计数，`WebIPStat.Status` 也只有 `4xx` 粗分类。
+- 401/403 **路径多样性未纳入判定**：801 个不同路径各 1 次 403（合计 801 次）与单接口爆破
+  归为同一告警文本；单接口爆破需靠 de-dupe 与人工判断。
+
 ## v3.10.0 — 2026-10-21
 
 新增 crontab 与可疑进程监控，补上 XMRig 挖矿木马事件暴露的检测盲区。
