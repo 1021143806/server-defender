@@ -105,7 +105,7 @@ func StartHeartbeat() {
 			defer t.Stop()
 			for range t.C {
 				// info 级：心跳不占告警位，也不应该让人分心。
-				Report("info", "remote.defender.heartbeat",
+				Report("info", "defender.heartbeat",
 					"server-defender 心跳", "近 10 分钟未产生新事件，本机监控正常运行。")
 			}
 		}()
@@ -144,7 +144,22 @@ func Report(level, kind, title, body string) {
 }
 
 // kindAllowed 判断类别是否在上报白名单内；空列表 = 全部。
+// heartbeatKind 心跳的 kind（与事件 kind 同命名空间，
+//
+//	但**受 report_kinds 白名单影响的方式不同**）。
+const heartbeatKind = "defender.heartbeat"
+
 func kindAllowed(allowed []string, kind string) bool {
+	// ⚠⚠ 2026-11-13 实踩：心跳**不受白名单约束**。
+	//
+	//	原因：report_kinds 是“哪些**事件**要上报”的筛选，而心跳是**保活信号**，
+	//	它不是事件。若心跳被白名单挡掉，上游会把“一切正常”误判为“失联”。
+	//
+	//	⭐ 判据：**保活信号不能由业务筛选决定** —— 否则只要用户只勾了 webmon，
+	//	   整台就永远上报不了心跳，而用户根本不会知道自己少勾了一项。
+	if kind == heartbeatKind {
+		return true
+	}
 	if len(allowed) == 0 {
 		return true
 	}

@@ -39,8 +39,8 @@ func TestHeartbeatIntervalLeavesMargin(t *testing.T) {
 func TestHeartbeatUsesInfoLevel(t *testing.T) {
 	// 心跳的 level/kind 写死在 StartHeartbeat 里，这里查源码确保没被改成 warn/error。
 	src := readSourceForTest(t, "reporter.go")
-	if !strings.Contains(src, `Report("info", "remote.defender.heartbeat"`) {
-		t.Fatal("🔴 心跳必须用 info 级 + 独立 kind（remote.defender.heartbeat）—— " +
+	if !strings.Contains(src, `Report("info", "defender.heartbeat"`) {
+		t.Fatal("🔴 心跳必须用 info 级 + 独立 kind（defender.heartbeat）—— " +
 			"用 warn/err 会占用告警位，与「不可行动的信息不该占用告警位」冲突")
 	}
 }

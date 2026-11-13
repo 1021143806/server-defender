@@ -45,8 +45,8 @@ const (
 	//	⭐ 判据：**单路径高频 404 = 业务逻辑问题；多路径 404 = 扫描** —— 用路径多样性区分，
 	//	   而不是直接放弃 404 告警（否则真扫描就没人管了）。
 	//	   取 20 与 webmonPathsCap 对齐：设计上本就认为「20 个不同路径」是有意义的量级。
-	webmon404PathMin  = 20             // 404 告警所需的不同路径数下限
-	webmonPathsCap    = 20             // 每 IP 保留的路径 TOP 上限
+	webmon404PathMin = 20 // 404 告警所需的不同路径数下限
+	webmonPathsCap   = 20 // 每 IP 保留的路径 TOP 上限
 	// webmonMissPathMax rateMissPaths 每 IP 最多保留的 404 路径数（硬上限）。
 	//
 	// ⚠️ 为什么需要（P4 写放大，20261113）：本字段是「窗口内出现过的 404 路径」全量集合，
@@ -555,7 +555,7 @@ func (s *webmonState) collectRateAlerts(h WebHit, ts time.Time, out *[]webmonAle
 	total := pruneHits(s.rateHits, h.IP, cutoff)
 	if total > webmonFreqLimit {
 		*out = append(*out, webmonAlertReq{level: "warning", title: "访问频率异常",
-			detail:    fmt.Sprintf("%s 5 分钟内请求 %d 次（阈值 %d），最近路径 %s", h.IP, total, webmonFreqLimit, h.Path),
+			detail:    s.freqDetail(h, total, s.statOf(h)),
 			dedupeKey: h.IP + ":freq", ts: ts})
 	}
 	// ---- ① 认证失败（401/403）：直接是探测特征 ----
@@ -682,6 +682,94 @@ func (s *webmonState) statusDist(ip, domain string) string {
 	return strings.Join(parts, " ")
 }
 
+// statOf 取该 IP 在当前域名下的画像；不存在返回 nil（调用方已持 s.mu）。
+//
+// ⚠️ 不把 *WebIPStat 从 aggregate 传进来：那会把两个函数的参数表耦合在一起，
+//
+//	而画像本来就在 domainIPs 里，查一次是 O(1)。
+func (s *webmonState) statOf(h WebHit) *WebIPStat {
+	dm := s.domainIPs[h.Domain]
+	if dm == nil {
+		return nil
+	}
+	return dm[h.IP]
+}
+
+// freqDetail 组装「访问频率异常」的详细画像。
+//
+// ⚠️ 旧版只报「IP 5 分钟 N 次 + 最近路径」，运维拿到后**仍不知道**：
+//
+//	· 在刷哪些路径（是首页轮询还是扫接口？）
+//	· 状态码分布（全是 200 = 正常业务；大量 4xx = 探测）
+//	· 什么客户端（浏览器 / App / 扫描器）
+//	· 是第一次来还是持续在刷
+//
+//	这些数据**本来就在 WebIPStat 里**（aggregate 已经算好），只是没写进告警。
+//	⭐ 判据：**能一句话说清的事，不要让人再去翻日志** —— 告警的价值在于让人不用查。
+func (s *webmonState) freqDetail(h WebHit, total int, st *WebIPStat) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s 在 %s 上 5 分钟内请求 %d 次（阈值 %d）", h.IP, h.Domain, total, webmonFreqLimit)
+
+	if st != nil {
+		// 状态码分布：区分「正常业务」与「探测」的关键
+		if len(st.Status) > 0 {
+			keys := make([]string, 0, len(st.Status))
+			for k := range st.Status {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			parts := make([]string, 0, len(keys))
+			for _, k := range keys {
+				parts = append(parts, fmt.Sprintf("%s×%d", k, st.Status[k]))
+			}
+			fmt.Fprintf(&b, "\n状态码：%s", strings.Join(parts, " "))
+		}
+
+		// 路径 TOP：一眼看出在刷什么
+		if len(st.Paths) > 0 {
+			type pv struct {
+				p string
+				n int64
+			}
+			ps := make([]pv, 0, len(st.Paths))
+			for p, n := range st.Paths {
+				ps = append(ps, pv{p, n})
+			}
+			sort.Slice(ps, func(i, j int) bool { return ps[i].n > ps[j].n })
+			limit := 5
+			if len(ps) < limit {
+				limit = len(ps)
+			}
+			b.WriteString("\n路径 TOP：")
+			for i := 0; i < limit; i++ {
+				fmt.Fprintf(&b, "\n  %d× %s", ps[i].n, trimPath(ps[i].p, 60))
+			}
+			if len(ps) > limit {
+				fmt.Fprintf(&b, "\n  ……共 %d 个不同路径", len(ps))
+			}
+		}
+
+		// 客户端：浏览器 / App / 扫描器
+		if st.UA != "" {
+			fmt.Fprintf(&b, "\n客户端：%s", trimPath(st.UA, 90))
+		}
+
+		// 活动区间：判断是首次冲击还是持续
+		fmt.Fprintf(&b, "\n活动区间：首次 %s → 最近 %s，今日累计 %d 次", st.First, st.Last, st.Today)
+	}
+
+	fmt.Fprintf(&b, "\n最新请求：%s", trimPath(h.Path, 80))
+	return b.String()
+}
+
+// trimPath 截断过长字符串（路径/UA 可能很长），保留头部。
+func trimPath(s string, max int) string {
+	if len(s) <= max {
+		return s
+	}
+	return s[:max] + "…"
+}
+
 // pruneMissPaths 裁掉窗口外的 404 路径，返回剩余不同路径数（调用方持有 rateMu）。
 //
 // ⚠️ 必须与 pruneHits 用**同一个 cutoff**，否则「次数够但路径数被历史虚增」，
@@ -695,6 +783,7 @@ func (s *webmonState) statusDist(ip, domain string) string {
 //	故同一 IP 每 webmonMissPathPruneGap 最多真正裁剪一次，其余时刻返回缓存值。
 //
 // ⭐ 准确性优先：缓存不是「可能过时的近似值」，而是**写入时同步精确维护**的路径数
+//
 //	（新路径 +1、重复路径不变，见 missPathCache 注释）。因此跳过扫描**不会**漏掉新路径；
 //	唯一滞后是「窗口外路径还没删」⇒ 计数可能偏高，而偏高只会更早告警，不会漏报。
 //
