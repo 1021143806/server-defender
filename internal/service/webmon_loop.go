@@ -34,7 +34,7 @@ const (
 	webmonAlertMax     = 200              // 告警留存量
 	webmonAlertDedupe  = 10 * time.Minute // 同 IP 同规则告警去重窗口
 	webmonRateWindow   = 5 * time.Minute  // 频率类告警统计窗口
-	webmonFreqLimit    = 300              // 5 分钟请求数告警阈值
+	webmonFreqLimit    = 600              // 5 分钟请求数告警阈值（=2 次/秒）
 	webmonScanLimit    = 50               // 5 分钟认证失败(401/403)数告警阈值
 	// webmon404PathMin 5 分钟内 404 涉及的不同路径数下限。
 	//
@@ -426,7 +426,18 @@ func (s *webmonState) aggregate(h WebHit, ts time.Time) {
 	// ---- 频率窗口（含 4xx 旁路），先于告警判定更新 ----
 	now := ts.Unix()
 	s.rateMu.Lock()
-	s.rateHits[h.IP] = append(s.rateHits[h.IP], now)
+	// ⭐ 2026-11-14：**轮询类路径不计入频率总量**（方案 B）。
+	//
+	//	实测背景：DSH 前端 /state 每秒轮询一次，恰好 1 次/秒
+	//	而阈值 webmonFreqLimit(300) 也是 1 次/秒 ⇒ **正常用量就卡在临界线上**，
+	//	每隔几分钟就报一次，99.98% 是 2xx。
+	//
+	//	⭐ 判据：**频率告警要捕的是“异常涨量”，不是“设计上的周期轮询”**。
+	//	   把已知轮询路径排除后，剩下的才是需要人看的信号。
+	//	   真扫描仍由「路径扫描」规则兵底（多路径 404），不会漏。
+	if !isPollPath(h.Path) {
+		s.rateHits[h.IP] = append(s.rateHits[h.IP], now)
+	}
 	// 4xx 按**性质**分流，不再一锅端（见 webmon404PathMin 的说明）。
 	//   auth：401/403 —— 认证/授权失败，直接是探测特征
 	//   miss：404     —— 资源不存在，需配合路径多样性才告警
@@ -693,6 +704,34 @@ func (s *webmonState) statOf(h WebHit) *WebIPStat {
 		return nil
 	}
 	return dm[h.IP]
+}
+
+// webmonPollPaths 已知的**周期性轮询路径前缀**，不计入频率总量。
+//
+// ⚠️ 2026-11-14 实测：DSH 前端的 /state 每秒轮询一次（设计行为），
+//
+//	/state?timeout=1000 里的 1000 就是客户端声明的超时毫秒数。
+//
+//	而阈值原本是 300 次/5分钟 = 1 次/秒 ⇒ 正常用量直接卡在临界线。
+//
+// ⭐ 判据：**频率告警要捕的是“异常涨量”，不是“设计上的周期轮询”**。
+//
+// ⚠️ 排除后不会漏真扫描：扫描的特征是多路径 404，
+//
+//	那由「路径扫描」规则（webmon404PathMin）覆盖，与频率无关。
+var webmonPollPaths = []string{
+	"/dsh-pet-",         // DSH 宠物页的 /state 与 /config（均为前端轮询）
+	"/api/dsh/v1/files", // DSH 文件列表（会话活跃时被频繁拉取）
+}
+
+// isPollPath 判断该请求路径是否属于已知轮询类（不计入频率总量）。
+func isPollPath(path string) bool {
+	for _, p := range webmonPollPaths {
+		if strings.HasPrefix(path, p) {
+			return true
+		}
+	}
+	return false
 }
 
 // freqDetail 组装「访问频率异常」的详细画像。
