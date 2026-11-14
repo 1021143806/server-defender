@@ -48,6 +48,41 @@ var (
 func statePath() string { return filepath.Join(dataDir(), stateFile) }
 func banPath() string   { return filepath.Join(dataDir(), banFile) }
 
+// BanStats 封禁统计快照。
+type BanStats struct {
+	Total int // perm_ban.txt 总条数（累计封禁 IP 数）
+	Today int // 今日新增（按记录时间前缀匹配）
+}
+
+// CountBans 统计封禁总数与今日新增。
+//
+// ⚠️ 为什么在封禁时现算而不缓存：
+//	perm_ban.txt 只在封禁时追加，封禁本身就是低频事件（实测数小时几条），
+//	2167 行读一遍约 1ms。缓存反而引入“何时失效”的复杂度。
+//
+// ⚠️ 读取失败返回零值而不报错：统计只是“附加信息”，
+//	不能因为它失败就影响封禁通知本身的发送。
+func CountBans() BanStats {
+	b, err := os.ReadFile(banPath())
+	if err != nil {
+		return BanStats{}
+	}
+	today := time.Now().Format("2006-01-02")
+	var st BanStats
+	for _, line := range strings.Split(string(b), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		st.Total++
+		// 行格式：IP\t原因\t时间\t地点
+		if strings.Contains(line, today) {
+			st.Today++
+		}
+	}
+	return st
+}
+
 // BanFilePath 导出封禁列表路径(供 handler 读取)。
 func BanFilePath() string { return banPath() }
 

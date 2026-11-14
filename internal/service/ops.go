@@ -33,8 +33,19 @@ func isRelaySelf() bool {
 func notifyBan(ip, reason, location, when string) {
 	// v3.11.0：同时推送到 PostSup 消息中心（与 NotifyCmd 并存，不替代）。
 	// ⚠️ Report 是非阻塞的（只往有界队列投），不会拖慢封禁动作本身。
-	Report("warn", "defender.ban", "封禁 IP "+ip+"："+reason,
-		"时间："+when+"\n地点："+location)
+	// ⭐ v3.14.0：带上累计封禁数 —— 单条告警看不出“已经拦了多少”，
+	//	而这个数字是判断“攻击规模”与“防御是否在生效”的直接依据。
+	//
+	// ⚠️ CountBans 失败只返回零值，不影响告警发送。
+	st := CountBans()
+	body := "时间：" + when + "\n地点：" + location
+	if st.Total > 0 {
+		body += fmt.Sprintf("\n累计已封禁：%d 个 IP", st.Total)
+		if st.Today > 1 {
+			body += fmt.Sprintf("（今日新增 %d）", st.Today)
+		}
+	}
+	Report("warn", "defender.ban", "封禁 IP "+ip+"："+reason, body)
 	cmd := Conf().NotifyCmd
 	if strings.TrimSpace(cmd) == "" {
 		return
