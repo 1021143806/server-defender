@@ -36,6 +36,14 @@ const (
 	webmonRateWindow   = 5 * time.Minute  // 频率类告警统计窗口
 	webmonFreqLimit    = 600              // 5 分钟请求数告警阈值（=2 次/秒）
 	webmonScanLimit    = 50               // 5 分钟认证失败(401/403)数告警阈值
+	// webmonScanLimitWithOK 是「**同窗口内有成功请求**」时的更高阈值。
+	//
+	//	⭐ 20261204：扫描器不会成功（密码猜解后不可能拿到 2xx），
+	//	  故有成功记录的 IP 其 401 更可能是**会话过期**。
+	//
+	//	⚠️ 但不能直接跳过：先登录成功再尝试别人账号也是真威胁，
+	//	  故只是抬高阈值（留着「异常涨量」的捕获能力）。
+	webmonScanLimitWithOK = 300
 	// webmon404PathMin 5 分钟内 404 涉及的不同路径数下限。
 	//
 	// ⚠️ 为什么 404 不能单看次数（20261113 实踩）：
@@ -76,6 +84,17 @@ const (
 const (
 	rateKeyAuth = "4:auth:" // 401/403
 	rateKeyMiss = "4:miss:" // 404
+	// rateKeyOK 记录**成功请求**（2xx/3xx）。
+	//
+	//	⭐ 20261204 新增（方案 B）：用于区分「会话过期的真人浏览器」与「扫描器」。
+	//
+	//	实测：60.190.252.186 长期共 68614 次请求、99.4% 是 200，
+	//	UA 是 Edge 158，但会话过期那几分钟会连续 401（前端轮询+重连），
+	//	5 分钟 75 次 ⇒ 超过阈值 50 ⇒ 误报「疑似扫描探测」。
+	//
+	//	⭐ 判据：**扫描器不会成功**。一个 5 分钟内有成功请求的 IP，
+	//	  它的 401 更可能是会话过期，而非密码猜解。
+	rateKeyOK = "2:ok:"
 )
 
 // webmonLogs 监控的域名日志清单（与公网 nginx vhost access_log 一一对应）。
@@ -445,6 +464,13 @@ func (s *webmonState) aggregate(h WebHit, ts time.Time) {
 	switch h.Status {
 	case 401, 403:
 		s.rateHits[rateKeyAuth+h.IP] = append(s.rateHits[rateKeyAuth+h.IP], now)
+	case 200, 201, 204, 301, 302, 304:
+		// ⭐ 20261204（方案 B）：记录**成功请求**，用于区分
+		//	「会话过期的真人」与「扫描器」（见 rateKeyOK 注释）。
+		//
+		//	⚠️ 不排除轮询路径：这里要的就是「这个 IP 能不能成功访问」，
+		//	  而轮询路径的 200 恰恰是最强的「他是正常用户」证据。
+		s.rateHits[rateKeyOK+h.IP] = append(s.rateHits[rateKeyOK+h.IP], now)
 	case 404:
 		s.rateHits[rateKeyMiss+h.IP] = append(s.rateHits[rateKeyMiss+h.IP], now)
 		m := s.rateMissPaths[h.IP]
@@ -569,12 +595,30 @@ func (s *webmonState) collectRateAlerts(h WebHit, ts time.Time, out *[]webmonAle
 			detail:    s.freqDetail(h, total, s.statOf(h)),
 			dedupeKey: h.IP + ":freq", ts: ts})
 	}
-	// ---- ① 认证失败（401/403）：直接是探测特征 ----
+	// ---- ① 认证失败（401/403） ----
+	//
+	//	⭐ 20261204（方案 B）：**窗口内有成功请求的 IP 不告警**。
+	//
+	//	实测误报（60.190.252.186）：长期 68614 次请求、99.4% 是 200，
+	//	UA 是 Edge 158，但会话过期那几分钟会连续 401（前端轮询+重连），
+	//	5 分钟 75 次 ⇒ 超阈值 50 ⇒ 误报「疑似扫描探测」。
+	//
+	//	⭐ 判据：**扫描器不会成功**。
+	//	  密码猜解的下一步是访问内容，而它拿不到凭据 ⇒ 不会有 2xx。
+	//	  反过来，能拿到 2xx 的 IP 已经通过了鉴权，它的 401 只能是会话过期。
+	//
+	//	⚠️ 不能因此完全取消告警：若一个 IP 先登录成功再大量尝试别人的账号，
+	//	  仍然需要告警 ⇒ 阈值改为 webmonScanLimitWithOK（更高），不是直接跳过。
 	auth := pruneHits(s.rateHits, rateKeyAuth+h.IP, cutoff)
-	if auth > webmonScanLimit {
+	okHits := pruneHits(s.rateHits, rateKeyOK+h.IP, cutoff)
+	limit := webmonScanLimit
+	if okHits > 0 {
+		limit = webmonScanLimitWithOK
+	}
+	if auth > limit {
 		*out = append(*out, webmonAlertReq{level: "warning", title: "疑似扫描探测",
-			detail: fmt.Sprintf("%s 5 分钟内认证失败 %d 次（%s，阈值 %d），最近路径 %s",
-				h.IP, auth, s.statusDist(h.IP, h.Domain), webmonScanLimit, h.Path),
+			detail: fmt.Sprintf("%s 5 分钟内认证失败 %d 次（%s，阈值 %d；同窗口成功 %d 次），最近路径 %s",
+				h.IP, auth, s.statusDist(h.IP, h.Domain), limit, okHits, h.Path),
 			dedupeKey: h.IP + ":scan", ts: ts})
 	}
 
